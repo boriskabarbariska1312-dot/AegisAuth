@@ -52,7 +52,7 @@ void createDatabase()
     check(!storage.database.hasUsers());
     check(permissions(dataDir) == 0700 && permissions(databasePath) == 0600);
     check(permissions(configDir) == 0700 && permissions(pepperPath) == 0600);
-    check(scalar("PRAGMA user_version").toInt() == 3);
+    check(scalar("PRAGMA user_version").toInt() == 4);
     check(scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").toInt() == 3);
     check(scalar("PRAGMA integrity_check").toString() == "ok");
 }

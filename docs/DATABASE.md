@@ -2,7 +2,7 @@
 
 ## Хранение и открытие
 
-Схема версии 3 определена в [schema.cpp](../src/database/schema.cpp).
+Схема версии 4 определена в [schema.cpp](../src/database/schema.cpp).
 Используется драйвер QSQLITE с SQLite 3.37 или новее. Все три таблицы
 создаются в [режиме STRICT](https://www.sqlite.org/stricttables.html).
 
@@ -32,6 +32,7 @@
 | 0 → 1 | Создать три таблицы и исходные индексы. |
 | 1 → 2 | Проверить конфликт логинов по NOCASE. Добавить регистронезависимый индекс, метки сессий и снимки логинов участников аудита. Заполнить имена по сохранившимся ссылкам. |
 | 2 → 3 | Создать `users_v3` с AUTOINCREMENT и NOCASE UNIQUE. Скопировать все десять полей каждой записи с исходными ID. Удалить старую таблицу и переименовать новую в `users`. |
+| 3 → 4 | Добавить счётчик `login_attempts.occurrences` и индекс `limited_attempts`. Старые попытки получают счётчик 1. Таблица пользователей и её триггеры сохраняются. |
 
 Индекс сроков блокировки и четыре триггера пользователей создаются
 для итоговой таблицы. Все переходы и изменения `PRAGMA user_version`
@@ -102,6 +103,7 @@ SQLite хранит верхнюю границу автоматически в�
 | `success` | INTEGER | Обязательно, 0 при отказе, 1 при успехе |
 | `reason` | TEXT | Обязательно, непустая после trim причина результата |
 | `created_at` | INTEGER | Обязательно, время попытки |
+| `occurrences` | INTEGER | Обязательно, DEFAULT 1, CHECK (occurrences > 0). Число попыток, представленных строкой |
 
 Возможные значения `reason` при работе сервиса — `success`, `wrong_password`,
 `unknown`, `disabled`, `locked`, `rate_limited`. Они предназначены для
@@ -122,7 +124,7 @@ SQLite хранит верхнюю границу автоматически в�
 
 Типы событий — `admin_created`, `user_registered`, `login_success`,
 `login_failed`, `temporary_lock`, `password_changed`, `user_disabled`,
-`user_enabled`, `user_deleted`, `access_denied`. Время передаётся сервисом
+`user_enabled`, `user_deleted`, `access_denied`, `rate_limited`, `report_export`. Время передаётся сервисом
 явно, что позволяет проверять временные интервалы с подставными часами.
 
 ## Связи и индексы
@@ -137,10 +139,16 @@ SQLite хранит верхнюю границу автоматически в�
 | Таблица | Индексы |
 | --- | --- |
 | users | Автоматический уникальный индекс по username с NOCASE, частичный `users_lock_expiry(locked_until)` для заданных сроков |
-| login_attempts | `attempts_user_time(user_id, created_at)`, `attempts_name_time(username, created_at)`, `attempts_time(created_at)`, частичный `admitted_attempts(created_at)` без отказов по общему лимиту |
+| login_attempts | `attempts_user_time(user_id, created_at)`, `attempts_name_time(username, created_at)`, `attempts_time(created_at)`, частичный `admitted_attempts(created_at)` без отказов по общему лимиту, `limited_attempts(created_at)` только для таких отказов |
 | audit_log | `audit_actor_time(actor_id, created_at)`, `audit_target_time(target_id, created_at)`, `audit_time(created_at)` |
 
 Составные индексы предназначены для выборки истории участника за период,
 отдельные индексы времени — для просмотра всех событий в хронологическом порядке.
 Индекс admitted_attempts используется для проверки скользящего окна.
 Обновления счётчиков и соответствующих записей журналов фиксируются вместе.
+
+В каждой календарной минуте UTC ограничитель создаёт максимум две новые
+строки `rate_limited` в каждом журнале. Для следующих отказов растёт
+`occurrences` второй попытки. Отображаемые итоги используют сумму счётчиков.
+Период общей квоты остаётся скользящим. Событие `report_export` фиксирует
+инициатора, вид административного отчёта и формат без пути или содержимого.

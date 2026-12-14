@@ -40,8 +40,14 @@ struct AuditEvent
     QString description;
 };
 
-class AuthError final : public std::runtime_error
+class AuthError : public std::runtime_error
 {
 public:
     using std::runtime_error::runtime_error;
+};
+
+class SessionExpired final : public AuthError
+{
+public:
+    using AuthError::AuthError;
 };

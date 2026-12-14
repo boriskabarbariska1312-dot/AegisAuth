@@ -1,6 +1,8 @@
 #pragma once
 
-#include "core/auth_types.h"
+#include "core/reports.h"
+
+#include <functional>
 
 #include <QSqlQuery>
 #include <QVariant>
@@ -31,6 +33,10 @@ public:
     Account insertUser(const QString &username, const QString &hash, qint64 time);
     void clearExpiredLocks(qint64 time);
     bool rateLimited(qint64 time) const;
+    void recordRateLimit(qint64 time);
+    Overview overview() const;
+    void visitReport(const ReportQuery &filter, qint64 actor, qint64 offset, int limit,
+                     const std::function<void(const QStringList &)> &consume) const;
     void recordSuccess(qint64 id, qint64 time);
     void recordFailure(qint64 id, int failures, std::optional<qint64> until);
     void logAttempt(const Account *user, const QString &name, bool success,
@@ -47,7 +53,8 @@ public:
 
 private:
     Account savedAccount(qint64 id) const;
-    QSqlQuery execute(const QString &sql, const QVariantList &values = {}) const;
+    QSqlQuery execute(const QString &sql, const QVariantList &values = {},
+                      bool forwardOnly = false) const;
     QSqlDatabase &db_;
     bool active_ = true;
 };

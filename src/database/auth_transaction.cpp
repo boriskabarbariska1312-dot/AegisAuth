@@ -69,9 +69,11 @@ void AuthTransaction::commit()
     active_ = false;
 }
 
-QSqlQuery AuthTransaction::execute(const QString &sql, const QVariantList &values) const
+QSqlQuery AuthTransaction::execute(const QString &sql, const QVariantList &values,
+                                    bool forwardOnly) const
 {
     QSqlQuery query(db_);
+    query.setForwardOnly(forwardOnly);
     if (!query.prepare(sql)) {
         throw std::runtime_error("Не удалось подготовить запрос к SQLite.");
     }
@@ -136,6 +138,35 @@ bool AuthTransaction::rateLimited(qint64 time) const
                          "AND reason <> 'rate_limited' LIMIT 1 OFFSET ?",
                          {time - AuthPolicy::windowSeconds, AuthPolicy::globalLimit - 1});
     return nextRow(query);
+}
+
+void AuthTransaction::recordRateLimit(qint64 time)
+{
+    // Первая запись отмечает начало отказов, вторая объединяет повторы за минуту UTC.
+    const auto start = time - time % 60;
+    auto rows = execute("SELECT id FROM login_attempts WHERE reason='rate_limited' "
+                        "AND created_at >= ? AND created_at < ? ORDER BY created_at, id LIMIT 2",
+                        {start, start + 60});
+    if (nextRow(rows) && nextRow(rows)) {
+        const auto id = rows.value(0);
+        rows.finish();
+        execute("UPDATE login_attempts SET occurrences=occurrences+1 WHERE id=?", {id});
+        return;
+    }
+    logAttempt(nullptr, "[без привязки]", false, "rate_limited", time);
+    audit(nullptr, nullptr, "rate_limited", "Превышен общий лимит входа", time);
+}
+
+Overview AuthTransaction::overview() const
+{
+    auto counts = execute("SELECT count(*), sum(is_disabled), count(locked_until) FROM users");
+    auto attempts = execute("SELECT sum(CASE WHEN success=1 THEN occurrences ELSE 0 END), "
+                            "sum(CASE WHEN success=0 THEN occurrences ELSE 0 END) FROM login_attempts");
+    if (!nextRow(counts) || !nextRow(attempts)) {
+        throw std::runtime_error("Не удалось получить показатели.");
+    }
+    return {counts.value(0).toLongLong(), counts.value(1).toLongLong(), counts.value(2).toLongLong(),
+            attempts.value(0).toLongLong(), attempts.value(1).toLongLong()};
 }
 
 void AuthTransaction::recordSuccess(qint64 id, qint64 time)

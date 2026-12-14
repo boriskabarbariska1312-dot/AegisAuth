@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/auth_types.h"
+#include "core/reports.h"
 
 #include <QList>
 #include <functional>
@@ -30,6 +30,9 @@ public:
     void setDisabled(const QString &username, bool disabled);
     void deleteUser(const QString &username);
     QList<AuditEvent> auditLog();
+    Overview overview();
+    ReportPage report(const ReportQuery &filter, int page = 0);
+    void exportReport(const ReportQuery &filter, ReportFormat format, const QString &path);
 
 private:
     struct Session {

@@ -1,9 +1,11 @@
 #include "core/app_storage.h"
-#include "core/auth_service.h"
 #include "ui/main_window.h"
 
 #include <QApplication>
+#include <QLibraryInfo>
+#include <QLocale>
 #include <QMessageBox>
+#include <QTranslator>
 
 #include <cstdlib>
 #include <stdexcept>
@@ -14,11 +16,14 @@ int main(int argc, char *argv[])
     ::umask(0077);
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("AegisAuth"));
+    QLocale::setDefault(QLocale(QLocale::Russian));
+    QTranslator translations;
+    if (translations.load("qtbase_ru", QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
+        app.installTranslator(&translations);
+    }
 
     try {
         StorageLock instanceLock;
-        AppStorage storage;
-        AuthService auth(storage);
         MainWindow window;
         window.show();
         return app.exec();

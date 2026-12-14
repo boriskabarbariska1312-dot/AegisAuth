@@ -357,7 +357,7 @@ void migration()
     });
     AppStorage upgraded;
     AuthService auth(upgraded, testTime);
-    check(scalar("PRAGMA user_version").toInt() == 3);
+    check(scalar("PRAGMA user_version").toInt() == 4);
     check(auth.login("manager", password));
     check(auth.listUsers().size() == 2);
     check(auth.auditLog().last().target == "Manager");
@@ -406,6 +406,21 @@ void migrateLockedAccount()
     auth.deleteUser("Inactive");
     auth.registerUser("NewUser", password);
     check(scalar("SELECT id FROM users WHERE username='newuser'").toInt() > 43);
+}
+
+void migrateAttempts()
+{
+    legacyDatabase(3, [](QSqlQuery &query, QSqlDatabase &) {
+        check(query.exec("INSERT INTO login_attempts(username,success,reason,created_at) "
+                         "VALUES ('Reader',1,'success',10),('Reader',0,'wrong_password',11)"));
+    });
+    AppStorage upgraded;
+    check(scalar("PRAGMA user_version").toInt() == 4);
+    check(scalar("SELECT count(*) FROM login_attempts WHERE occurrences=1").toInt() == 2);
+    check(scalar("SELECT created_at FROM login_attempts WHERE success=1").toInt() == 10);
+    check(scalar("PRAGMA foreign_keys").toBool());
+    QSqlQuery query(connection());
+    check(!query.exec("UPDATE login_attempts SET occurrences=0"));
 }
 
 void migrationRollback()
@@ -462,6 +477,7 @@ int main(int argc, char *argv[])
         {"administration", administration}, {"last_admin", lastAdmin},
         {"audit", audit}, {"atomicity", atomicity}, {"migration", migration},
         {"migrate_locked", migrateLockedAccount}, {"migration_rollback", migrationRollback},
+        {"migrate_attempts", migrateAttempts},
         {"deleted_identity", deletedIdentity}, {"revoked_privileges", revokedPrivileges}
     };
     try {

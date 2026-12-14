@@ -101,6 +101,12 @@ constexpr const char *migration3[] = {
     "PRAGMA user_version = 3"
 };
 
+constexpr const char *migration4[] = {
+    "ALTER TABLE login_attempts ADD COLUMN occurrences INTEGER NOT NULL DEFAULT 1 CHECK (occurrences > 0)",
+    "CREATE INDEX limited_attempts ON login_attempts(created_at) WHERE reason='rate_limited'",
+    "PRAGMA user_version = 4"
+};
+
 void setForeignKeys(QSqlQuery &query, bool enabled)
 {
     if (!query.exec(enabled ? "PRAGMA foreign_keys = ON" : "PRAGMA foreign_keys = OFF")
@@ -174,8 +180,11 @@ void migrateSchema(QSqlDatabase &database, int targetVersion)
             applyMigration(query, migration3);
         }
         if (version < targetVersion) {
-            if (targetVersion >= 2) {
+            if (version < 3 && targetVersion >= 2) {
                 applyMigration(query, userObjects);
+            }
+            if (targetVersion >= 4) {
+                applyMigration(query, migration4);
             }
             if (!query.exec("PRAGMA foreign_key_check") || query.next() || query.lastError().isValid()) {
                 throw std::runtime_error("Миграция отменена из-за нарушения внешних ключей.");

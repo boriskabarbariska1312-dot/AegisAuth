@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 300" width="320" height="300">
+  <defs>
+    <radialGradient id="halo">
+      <stop stop-color="#ae45ee" stop-opacity=".65"/>
+      <stop offset="1" stop-color="#8724ce" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#edcbff"/>
+      <stop offset=".45" stop-color="#b44ce0"/>
+      <stop offset=".78" stop-color="#6723a0"/>
+      <stop offset="1" stop-color="#f0bfff"/>
+    </linearGradient>
+    <linearGradient id="glass" x1=".15" y1="0" x2=".85" y2="1">
+      <stop stop-color="#bd5beb"/>
+      <stop offset=".4" stop-color="#832abe"/>
+      <stop offset="1" stop-color="#30174c"/>
+    </linearGradient>
+  </defs>
+  <circle cx="160" cy="150" r="150" fill="url(#halo)"/>
+  <g fill="none" stroke="#c777ff">
+    <circle cx="160" cy="150" r="103" opacity=".35"/>
+    <circle cx="160" cy="150" r="130" opacity=".25" stroke-dasharray="2,5"/>
+    <ellipse cx="160" cy="150" rx="158" ry="64" transform="rotate(-28 160 150)" opacity=".55"/>
+    <ellipse cx="160" cy="150" rx="158" ry="64" transform="rotate(28 160 150)" opacity=".3"/>
+  </g>
+  <g fill="#e5a2fa">
+    <circle cx="57" cy="150" r="4"/><circle cx="256" cy="62" r="4"/>
+    <circle cx="241" cy="214" r="3"/><circle cx="102" cy="266" r="2.5"/>
+    <path d="M52 56l3 9 9 3-9 3-3 9-3-9-9-3 9-3zM280 151l2 7 7 2-7 2-2 7-2-7-7-2 7-2z"/>
+  </g>
+  <path d="M160 51Q191 77 240 86V141Q240 207 160 248Q80 207 80 141V86Q129 77 160 51Z" fill="#381557" stroke="url(#rim)" stroke-width="3"/>
+  <path d="M160 63Q191 86 230 94V140Q230 200 160 236Q90 200 90 140V94Q129 86 160 63Z" fill="url(#glass)" stroke="#daa8ff" stroke-width="1.5"/>
+  <path d="M160 64V235Q91 199 91 140V95Q130 87 160 64Z" fill="#e4a9ff" opacity=".13"/>
+  <path d="M141 137V124a19 19 0 0 1 38 0V137" fill="none" stroke="#fff3ff" stroke-width="8" stroke-linecap="round"/>
+  <rect x="129" y="133" width="62" height="50" rx="11" fill="#fff3ff"/>
+  <circle cx="160" cy="153" r="6" fill="#67268a"/>
+  <path d="M160 155v11" stroke="#67268a" stroke-width="5" stroke-linecap="round"/>
+</svg>

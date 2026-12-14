@@ -44,7 +44,7 @@ void rejectLogin(AuthTransaction &tx, const Account *account, const QString &rea
 {
     tx.logAttempt(account, account ? account->profile.username : QStringLiteral("[без привязки]"),
                   false, reason, now);
-    tx.audit(nullptr, account, "login_failed", "Вход отклонён. Причина — " + reason, now);
+    tx.audit(nullptr, account, "login_failed", Reports::reasonName(reason), now);
 }
 }
 
@@ -91,7 +91,7 @@ bool AuthService::login(const QString &username, const QString &password)
     const auto now = clock_();
     tx.clearExpiredLocks(now);
     if (tx.rateLimited(now)) {
-        rejectLogin(tx, nullptr, "rate_limited", now);
+        tx.recordRateLimit(now);
         tx.commit();
         return false;
     }
@@ -141,7 +141,7 @@ Account AuthService::authorize(AuthTransaction &tx, qint64 now, bool adminOnly,
         logout();
         tx.audit(nullptr, nullptr, "access_denied", operation, now);
         tx.commit();
-        throw AuthError("Требуется вход в систему.");
+        throw SessionExpired("Сессия завершена. Войдите снова.");
     }
     if (adminOnly && actor->profile.role != Role::Admin) {
         tx.audit(&*actor, nullptr, "access_denied", operation, now);

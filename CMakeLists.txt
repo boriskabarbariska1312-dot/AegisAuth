@@ -12,6 +12,15 @@ pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
 add_library(aegis_ui OBJECT
     src/ui/main_window.cpp
     src/ui/main_window.h
+    src/ui/credentials_form.cpp
+    src/ui/credentials_form.h
+    src/ui/dashboard.cpp
+    src/ui/report_view.cpp
+    src/ui/report_view.h
+    src/ui/service_runner.cpp
+    src/ui/service_runner.h
+    src/ui/widgets.cpp
+    src/ui/widgets.h
 )
 target_include_directories(aegis_ui PUBLIC src)
 target_link_libraries(aegis_ui PUBLIC Qt6::Widgets)
@@ -19,6 +28,19 @@ qt_add_resources(aegis_ui styles
     PREFIX "/"
     BASE resources
     FILES resources/styles/main.qss
+          resources/icons/app.svg
+          resources/icons/check.svg
+          resources/icons/down.svg
+          resources/icons/download.svg
+          resources/icons/exit.svg
+          resources/icons/history.svg
+          resources/icons/journal.svg
+          resources/icons/lock.svg
+          resources/icons/overview.svg
+          resources/icons/profile.svg
+          resources/icons/refresh.svg
+          resources/icons/shield.svg
+          resources/icons/users.svg
 )
 
 add_library(aegis_storage STATIC
@@ -27,6 +49,10 @@ add_library(aegis_storage STATIC
     src/core/auth_service.cpp
     src/core/auth_service.h
     src/core/auth_types.h
+    src/core/reports.h
+    src/core/reports.cpp
+    src/core/report_service.cpp
+    src/database/report_query.cpp
     src/database/auth_transaction.cpp
     src/database/auth_transaction.h
     src/security/auth_policy.cpp
@@ -43,8 +69,10 @@ add_library(aegis_storage STATIC
 target_include_directories(aegis_storage PUBLIC src)
 target_link_libraries(aegis_storage PUBLIC Qt6::Sql PkgConfig::SODIUM)
 
+target_link_libraries(aegis_ui PUBLIC aegis_storage)
+
 add_executable(AegisAuth src/main.cpp)
-target_link_libraries(AegisAuth PRIVATE aegis_ui aegis_storage)
+target_link_libraries(AegisAuth PRIVATE aegis_ui)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -74,11 +102,26 @@ if(BUILD_TESTING)
     add_test(NAME startup.instance_lock COMMAND startup_test $<TARGET_FILE:AegisAuth>)
     set_tests_properties(startup.instance_lock PROPERTIES TIMEOUT 20)
 
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_executable(gui_test tests/gui_test.cpp)
+    target_link_libraries(gui_test PRIVATE aegis_ui Qt6::Test)
+    foreach(scenario IN ITEMS setup signup admin revocation dialog shutdown recovery)
+        add_test(NAME gui.${scenario} COMMAND gui_test ${scenario})
+        set_tests_properties(gui.${scenario} PROPERTIES TIMEOUT 25 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+
+    add_executable(report_test tests/report_test.cpp)
+    target_link_libraries(report_test PRIVATE aegis_storage)
+    foreach(scenario IN ITEMS scope formats escaping pages aggregation)
+        add_test(NAME report.${scenario} COMMAND report_test ${scenario})
+        set_tests_properties(report.${scenario} PROPERTIES TIMEOUT 30)
+    endforeach()
+
     add_executable(auth_test tests/auth_test.cpp)
     target_link_libraries(auth_test PRIVATE aegis_storage)
     foreach(scenario IN ITEMS setup competing_setup registration login lockout throttle
             password_change permissions administration last_admin audit atomicity migration
-            migrate_locked migration_rollback deleted_identity revoked_privileges)
+            migrate_locked migrate_attempts migration_rollback deleted_identity revoked_privileges)
         add_test(NAME auth.${scenario} COMMAND auth_test ${scenario})
         set_tests_properties(auth.${scenario} PROPERTIES TIMEOUT 30)
     endforeach()

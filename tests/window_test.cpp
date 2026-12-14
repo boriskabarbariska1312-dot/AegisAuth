@@ -1,4 +1,5 @@
 #include "ui/main_window.h"
+#include "test_support.h"
 
 #include <QApplication>
 #include <QDebug>
@@ -8,6 +9,8 @@
 
 int main(int argc, char *argv[])
 {
+    QTemporaryDir sandbox;
+    TestSupport::isolate(sandbox);
     QApplication app(argc, argv);
     MainWindow window;
     window.show();
