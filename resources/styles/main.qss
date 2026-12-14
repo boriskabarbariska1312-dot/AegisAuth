@@ -1,0 +1,25 @@
+QWidget#mainWindow {
+    background-color: #141019;
+}
+
+QLabel {
+    color: #F4EFF7;
+}
+
+QLabel#badge {
+    background-color: #9224BE;
+    border-radius: 16px;
+    padding: 16px;
+    font-size: 24px;
+    font-weight: bold;
+}
+
+QLabel#title {
+    font-size: 30px;
+    font-weight: bold;
+}
+
+QLabel#subtitle {
+    color: #A99AB5;
+    font-size: 14px;
+}
