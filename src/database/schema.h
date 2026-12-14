@@ -2,4 +2,5 @@
 
 class QSqlDatabase;
 
-void migrateSchema(QSqlDatabase &database);
+constexpr int currentSchemaVersion = 3;
+void migrateSchema(QSqlDatabase &database, int targetVersion = currentSchemaVersion);

@@ -1,48 +1,29 @@
 #include "core/app_storage.h"
+#include "database/auth_transaction.h"
+#include "test_support.h"
 
-#include <QCoreApplication>
-#include <QDebug>
+#include <QDateTime>
 #include <QDir>
-#include <QFile>
 #include <QMap>
 #include <QScopeGuard>
-#include <QSqlQuery>
-#include <QStandardPaths>
-#include <QTemporaryDir>
 #include <QUuid>
-#include <QVariant>
 
+#include <array>
+#include <barrier>
+#include <csignal>
 #include <cstdlib>
-#include <source_location>
-#include <stdexcept>
+#include <future>
+#include <memory>
+#include <sys/resource.h>
 #include <sys/stat.h>
+
+using namespace TestSupport;
 
 namespace {
 QString dataDir;
 QString configDir;
 QString databasePath;
 QString pepperPath;
-
-void check(bool passed, std::source_location location = std::source_location::current())
-{
-    if (!passed) {
-        qCritical() << "Проверка не прошла в функции" << location.function_name()
-                    << "на строке" << location.line();
-        throw std::logic_error("Нарушено условие теста.");
-    }
-}
-
-template<typename Operation>
-void expectError(Operation operation,
-                 std::source_location location = std::source_location::current())
-{
-    try {
-        operation();
-    } catch (const std::runtime_error &) {
-        return;
-    }
-    check(false, location);
-}
 
 mode_t permissions(const QString &path)
 {
@@ -51,24 +32,17 @@ mode_t permissions(const QString &path)
     return info.st_mode & 07777;
 }
 
-QSqlDatabase connection()
-{
-    const auto names = QSqlDatabase::connectionNames();
-    check(names.size() == 1);
-    return QSqlDatabase::database(names.first(), false);
-}
-
-QVariant scalar(const QString &sql)
-{
-    QSqlQuery query(connection());
-    check(query.exec(sql) && query.next());
-    return query.value(0);
-}
-
 QString testHash()
 {
     PasswordHasher hasher(configDir, PasswordHasher::PepperPolicy::CreateIfMissing);
     return hasher.hash(QUuid::createUuid().toRfc4122());
+}
+
+void insertUser(Database &database, const QString &username, const QString &hash)
+{
+    AuthTransaction tx(database);
+    tx.insertUser(username, hash, QDateTime::currentSecsSinceEpoch());
+    tx.commit();
 }
 
 void createDatabase()
@@ -78,8 +52,8 @@ void createDatabase()
     check(!storage.database.hasUsers());
     check(permissions(dataDir) == 0700 && permissions(databasePath) == 0600);
     check(permissions(configDir) == 0700 && permissions(pepperPath) == 0600);
-    check(scalar("PRAGMA user_version").toInt() == 1);
-    check(scalar("SELECT count(*) FROM sqlite_master WHERE type='table'").toInt() == 3);
+    check(scalar("PRAGMA user_version").toInt() == 3);
+    check(scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").toInt() == 3);
     check(scalar("PRAGMA integrity_check").toString() == "ok");
 }
 
@@ -88,7 +62,7 @@ void reopenDatabase()
     const QString username = QStringLiteral("Тест 'пользователь'");
     {
         Database database(dataDir);
-        database.insertUser(username, testHash());
+        insertUser(database, username, testHash());
     }
     check(QSqlDatabase::connectionNames().isEmpty());
     Database reopened(dataDir);
@@ -102,7 +76,7 @@ void reopenDatabase()
 void constraints()
 {
     Database database(dataDir);
-    database.insertUser("test", testHash());
+    insertUser(database, "test", testHash());
     QSqlQuery query(connection());
     for (const auto *sql : {
              "UPDATE users SET username = '   '",
@@ -126,10 +100,24 @@ void duplicateUsername()
     Database database(dataDir);
     const auto original = testHash();
     const auto replacement = testHash();
-    database.insertUser("test", original);
-    expectError([&] { database.insertUser("test", replacement); });
+    insertUser(database, "test", original);
+    expectError([&] { insertUser(database, "test", replacement); });
     check(scalar("SELECT count(*) FROM users").toInt() == 1);
     check(scalar("SELECT password_hash FROM users").toString() == original);
+}
+
+void asciiUniqueness()
+{
+    Database database(dataDir);
+    insertUser(database, "Alice_1", testHash());
+    QSqlQuery query(connection());
+    check(query.exec("INSERT INTO users(username,password_hash) "
+                     "SELECT 'other',password_hash FROM users"));
+    check(!query.exec("INSERT INTO users(username,password_hash) "
+                      "SELECT 'ALICE_1',password_hash FROM users WHERE username='other'"));
+    check(!query.exec("UPDATE users SET username='aLiCe_1' WHERE username='other'"));
+    check(scalar("SELECT username FROM users WHERE username='alice_1'").toString() == "Alice_1");
+    check(scalar("SELECT count(*) FROM users").toInt() == 2);
 }
 
 void foreignKeys()
@@ -153,7 +141,7 @@ void foreignKeys()
 void history()
 {
     Database database(dataDir);
-    database.insertUser("test", testHash());
+    insertUser(database, "test", testHash());
     QSqlQuery query(connection());
     check(query.exec("INSERT INTO login_attempts(user_id, username, success, reason) "
                      "SELECT id, username, 1, 'ok' FROM users"));
@@ -213,7 +201,7 @@ void readWriteErrors()
         const auto hash = testHash();
         check(QFile::remove(pepperPath));
         check(query.exec("PRAGMA query_only = ON"));
-        expectError([&] { database.insertUser("test", hash); });
+        expectError([&] { insertUser(database, "test", hash); });
         check(!database.hasUsers());
         check(query.exec("PRAGMA query_only = OFF"));
         check(query.exec("DROP TABLE users"));
@@ -280,7 +268,7 @@ void restart()
     const auto password = testPassword();
     {
         AppStorage storage;
-        storage.database.insertUser("test", storage.passwords.hash(password));
+        insertUser(storage.database, "test", storage.passwords.hash(password));
     }
     AppStorage reopened;
     check(reopened.passwords.verify(password, scalar("SELECT password_hash FROM users").toString()));
@@ -292,7 +280,7 @@ void missingPepper()
         AppStorage storage;
         const auto password = testPassword();
         const auto hash = storage.passwords.hash(password);
-        storage.database.insertUser("test", hash);
+        insertUser(storage.database, "test", hash);
         check(QFile::remove(pepperPath));
         expectError([&] { (void)storage.passwords.verify(password, hash); });
         expectError([&] { (void)storage.passwords.hash(password); });
@@ -307,7 +295,7 @@ void damagedPepper()
 {
     {
         AppStorage storage;
-        storage.database.insertUser("test", storage.passwords.hash(testPassword()));
+        insertUser(storage.database, "test", storage.passwords.hash(testPassword()));
     }
     QFile file(pepperPath);
     check(file.open(QIODevice::ReadWrite));
@@ -319,6 +307,58 @@ void damagedPepper()
     check(file.resize(12));
     expectError([] { AppStorage storage; });
     check(file.size() == 12);
+}
+
+void interruptedPepper()
+{
+    // Ограничиваем размер файла в этом тестовом процессе до половины записи.
+    struct rlimit original {};
+    check(::getrlimit(RLIMIT_FSIZE, &original) == 0);
+    const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+    check(handler != SIG_ERR);
+    const struct rlimit limited {32, original.rlim_max};
+    check(::setrlimit(RLIMIT_FSIZE, &limited) == 0);
+    expectError([] {
+        PasswordHasher hasher(configDir, PasswordHasher::PepperPolicy::CreateIfMissing);
+    });
+    check(::setrlimit(RLIMIT_FSIZE, &original) == 0);
+    check(std::signal(SIGXFSZ, handler) != SIG_ERR);
+    check(!QFile::exists(pepperPath));
+    check(QDir(configDir).isEmpty());
+    const auto password = testPassword();
+    AppStorage storage;
+    check(storage.passwords.verify(password, storage.passwords.hash(password)));
+}
+
+void concurrentPepper()
+{
+    constexpr int count = 4;
+    std::barrier start(count);
+    std::array<std::future<std::unique_ptr<PasswordHasher>>, count> tasks;
+    for (auto &task : tasks) {
+        task = std::async(std::launch::async, [&] {
+            start.arrive_and_wait();
+            return std::make_unique<PasswordHasher>(
+                configDir, PasswordHasher::PepperPolicy::CreateIfMissing);
+        });
+    }
+    std::array<std::unique_ptr<PasswordHasher>, count> hashers;
+    for (int i = 0; i < count; ++i) {
+        hashers[i] = tasks[i].get();
+    }
+    const auto password = testPassword();
+    const auto hash = hashers.front()->hash(password);
+    for (const auto &hasher : hashers) {
+        check(hasher->verify(password, hash));
+    }
+    check(permissions(pepperPath) == 0600);
+    check(QDir(configDir).entryList(QDir::Files) == QStringList{"pepper.key"});
+    struct stat before {}, after {};
+    check(::stat(QFile::encodeName(pepperPath).constData(), &before) == 0);
+    PasswordHasher reopened(configDir, PasswordHasher::PepperPolicy::CreateIfMissing);
+    check(reopened.verify(password, hash));
+    check(::stat(QFile::encodeName(pepperPath).constData(), &after) == 0);
+    check(before.st_ino == after.st_ino && after.st_size == 64);
 }
 
 void unsafePepper()
@@ -341,30 +381,23 @@ void unsafePepper()
 
 int main(int argc, char *argv[])
 {
-    QTemporaryDir sandbox;
-    if (!sandbox.isValid()
-        || !qputenv("XDG_DATA_HOME", QFile::encodeName(sandbox.filePath("data")))
-        || !qputenv("XDG_CONFIG_HOME", QFile::encodeName(sandbox.filePath("config")))) {
-        return EXIT_FAILURE;
-    }
     QCoreApplication app(argc, argv);
-    app.setApplicationName("AegisAuth");
-    dataDir = sandbox.filePath("data/AegisAuth");
-    configDir = sandbox.filePath("config/AegisAuth");
-    databasePath = dataDir + "/aegis.sqlite3";
-    pepperPath = configDir + "/pepper.key";
-
+    QTemporaryDir sandbox;
     const QMap<QString, void (*)()> cases{
         {"create", createDatabase}, {"reopen", reopenDatabase}, {"constraints", constraints},
         {"duplicate", duplicateUsername}, {"foreign_keys", foreignKeys}, {"history", history},
         {"open_errors", openErrors}, {"rollback", rollback}, {"io_errors", readWriteErrors},
         {"passwords", passwords}, {"salt_pepper", saltAndPepper}, {"restart", restart},
         {"missing_pepper", missingPepper}, {"damaged_pepper", damagedPepper},
-        {"unsafe_pepper", unsafePepper}
+        {"unsafe_pepper", unsafePepper}, {"ascii_unique", asciiUniqueness},
+        {"interrupted_pepper", interruptedPepper}, {"concurrent_pepper", concurrentPepper}
     };
     try {
-        check(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) == dataDir);
-        check(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) == configDir);
+        isolate(sandbox);
+        dataDir = sandbox.filePath("data/AegisAuth");
+        configDir = sandbox.filePath("config/AegisAuth");
+        databasePath = dataDir + "/aegis.sqlite3";
+        pepperPath = configDir + "/pepper.key";
         const auto run = cases.value(app.arguments().value(1));
         check(run != nullptr);
         run();

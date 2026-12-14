@@ -10,9 +10,9 @@ public:
     Q_DISABLE_COPY_MOVE(Database)
 
     [[nodiscard]] bool hasUsers() const;
-    void insertUser(const QString &username, const QString &passwordHash);
 
 private:
+    friend class AuthTransaction;
     void close();
 
     QSqlDatabase database_;

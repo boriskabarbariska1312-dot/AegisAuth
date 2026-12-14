@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -24,21 +26,41 @@ void checksum(const PepperFile &file, unsigned char *output)
     }
 }
 
-void createPepper(const char *path, PepperFile &file)
+bool createPepper(const char *path, PepperFile &file)
 {
     randombytes_buf(file.data(), keySize);
     checksum(file, file.data() + keySize);
 
-    // Никогда не заменяем файл, даже если его создал другой экземпляр при запуске.
-    const int fd = ::open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    QByteArray temporary = QByteArray(path) + ".XXXXXX";
+    const int fd = ::mkostemp(temporary.data(), O_CLOEXEC);
     if (fd < 0) {
-        throw std::runtime_error("Не удалось создать файл Pepper.");
+        throw std::runtime_error("Не удалось создать временный файл Pepper.");
     }
+    auto cleanup = qScopeGuard([&] { ::unlink(temporary.constData()); });
     const auto closeFile = qScopeGuard([fd] { ::close(fd); });
     if (::fchmod(fd, 0600) != 0 || ::write(fd, file.data(), file.size()) != ssize_t(file.size())
         || ::fsync(fd) != 0) {
         throw std::runtime_error("Не удалось сохранить Pepper. Проверьте каталог конфигурации.");
     }
+
+    // Имя pepper.key становится доступным только после записи всех байтов.
+    const auto parent = temporary.left(temporary.lastIndexOf('/'));
+    const int dir = ::open(parent.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) {
+        throw std::runtime_error("Не удалось открыть каталог Pepper.");
+    }
+    const auto closeDirectory = qScopeGuard([dir] { ::close(dir); });
+    if (::renameat2(AT_FDCWD, temporary.constData(), AT_FDCWD, path, RENAME_NOREPLACE) != 0) {
+        if (errno == EEXIST) {
+            return false;
+        }
+        throw std::runtime_error("Не удалось атомарно сохранить Pepper.");
+    }
+    cleanup.dismiss();
+    if (::fsync(dir) != 0) {
+        throw std::runtime_error("Не удалось синхронизировать каталог Pepper.");
+    }
+    return true;
 }
 
 void loadPepper(const char *path, PasswordHasher::PepperPolicy policy, PepperFile &file)
@@ -46,7 +68,10 @@ void loadPepper(const char *path, PasswordHasher::PepperPolicy policy, PepperFil
     const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         if (errno == ENOENT && policy == PasswordHasher::PepperPolicy::CreateIfMissing) {
-            createPepper(path, file);
+            if (!createPepper(path, file)) {
+                // Конкурирующий процесс опубликовал ключ раньше. Проверяем его как при запуске.
+                loadPepper(path, PasswordHasher::PepperPolicy::RequireExisting, file);
+            }
             return;
         }
         throw std::runtime_error("Pepper отсутствует или недоступен. Восстановите исходный ключ.");

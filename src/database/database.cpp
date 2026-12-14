@@ -52,13 +52,6 @@ Database::Database(const QString &directory)
             throw std::runtime_error("Не удалось открыть базу данных SQLite.");
         }
 
-        QSqlQuery query(database_);
-        if (!query.exec(QStringLiteral("PRAGMA foreign_keys = ON"))
-            || !query.exec(QStringLiteral("PRAGMA foreign_keys")) || !query.next()
-            || query.value(0).toInt() != 1) {
-            throw std::runtime_error("Не удалось включить внешние ключи SQLite.");
-        }
-        query.finish();
         migrateSchema(database_);
     } catch (...) {
         close();
@@ -86,27 +79,4 @@ bool Database::hasUsers() const
         throw std::runtime_error("Не удалось проверить наличие учётных записей.");
     }
     return query.value(0).toBool();
-}
-
-void Database::insertUser(const QString &username, const QString &passwordHash)
-{
-    if (username.trimmed().isEmpty() || username.contains(QChar::Null)
-        || passwordHash.isEmpty() || passwordHash.contains(QChar::Null)) {
-        throw std::runtime_error("Некорректные данные учётной записи.");
-    }
-
-    QSqlQuery query(database_);
-    if (!query.prepare(QStringLiteral(
-            "INSERT INTO users (username, password_hash, role) VALUES (:name, :hash, 'user') "
-            "ON CONFLICT(username) DO NOTHING"))) {
-        throw std::runtime_error("Не удалось подготовить запись пользователя.");
-    }
-    query.bindValue(QStringLiteral(":name"), username);
-    query.bindValue(QStringLiteral(":hash"), passwordHash);
-    if (!query.exec()) {
-        throw std::runtime_error("Не удалось записать учётную запись в базу данных.");
-    }
-    if (query.numRowsAffected() == 0) {
-        throw std::runtime_error("Этот логин уже занят.");
-    }
 }
