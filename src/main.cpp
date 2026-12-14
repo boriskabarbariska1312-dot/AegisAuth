@@ -1,29 +1,26 @@
+#include "core/app_storage.h"
 #include "ui/main_window.h"
 
 #include <QApplication>
 #include <QMessageBox>
-#include <QSqlDatabase>
-#include <sodium.h>
 
 #include <cstdlib>
+#include <stdexcept>
+#include <sys/stat.h>
 
 int main(int argc, char *argv[])
 {
+    ::umask(0077);
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("AegisAuth"));
 
-    if (sodium_init() < 0) {
-        QMessageBox::critical(nullptr, app.applicationName(),
-                              QStringLiteral("Не удалось инициализировать Libsodium."));
+    try {
+        AppStorage storage;
+        MainWindow window;
+        window.show();
+        return app.exec();
+    } catch (const std::runtime_error &error) {
+        QMessageBox::critical(nullptr, app.applicationName(), QString::fromUtf8(error.what()));
         return EXIT_FAILURE;
     }
-    if (!QSqlDatabase::isDriverAvailable(QStringLiteral("QSQLITE"))) {
-        QMessageBox::critical(nullptr, app.applicationName(),
-                              QStringLiteral("Не найден драйвер SQLite для Qt 6."));
-        return EXIT_FAILURE;
-    }
-
-    MainWindow window;
-    window.show();
-    return app.exec();
 }

@@ -21,8 +21,23 @@ qt_add_resources(aegis_ui styles
     FILES resources/styles/main.qss
 )
 
+add_library(aegis_storage STATIC
+    src/core/app_storage.cpp
+    src/core/app_storage.h
+    src/crypto/password_hasher.cpp
+    src/crypto/password_hasher.h
+    src/database/database.cpp
+    src/database/database.h
+    src/database/schema.cpp
+    src/database/schema.h
+    src/security/private_directory.cpp
+    src/security/private_directory.h
+)
+target_include_directories(aegis_storage PUBLIC src)
+target_link_libraries(aegis_storage PUBLIC Qt6::Sql PkgConfig::SODIUM)
+
 add_executable(AegisAuth src/main.cpp)
-target_link_libraries(AegisAuth PRIVATE aegis_ui Qt6::Sql PkgConfig::SODIUM)
+target_link_libraries(AegisAuth PRIVATE aegis_ui aegis_storage)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -35,4 +50,13 @@ if(BUILD_TESTING)
     add_test(NAME window COMMAND window_test)
     set_tests_properties(window PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     set_tests_properties(dependencies window PROPERTIES TIMEOUT 10)
+
+    add_executable(storage_test tests/storage_test.cpp)
+    target_link_libraries(storage_test PRIVATE aegis_storage)
+    foreach(scenario IN ITEMS create reopen constraints duplicate foreign_keys history
+            open_errors rollback io_errors passwords salt_pepper restart
+            missing_pepper damaged_pepper unsafe_pepper)
+        add_test(NAME storage.${scenario} COMMAND storage_test ${scenario})
+        set_tests_properties(storage.${scenario} PROPERTIES TIMEOUT 30)
+    endforeach()
 endif()
