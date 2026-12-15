@@ -13,7 +13,7 @@ QHttpHeaders responseHeaders(const Response &response)
     headers.append("Content-Type", type);
     headers.append("Cache-Control", "no-store");
     headers.append("X-Content-Type-Options", "nosniff");
-    headers.append("Referrer-Policy", "no-referrer");
+    headers.append("Referrer-Policy", "same-origin");
     headers.append("X-Frame-Options", "DENY");
     headers.append("Content-Security-Policy", "default-src 'self'; base-uri 'none'; "
                    "object-src 'none'; frame-ancestors 'none'; form-action 'self'");
