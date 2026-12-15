@@ -7,6 +7,7 @@ class ProxyPolicy final
 {
 public:
     ProxyPolicy();
+    static QByteArray configuredHost();
     bool trusts(const QHostAddress &peer) const;
     QByteArray host;
     bool useRealIp = false;

@@ -3,6 +3,7 @@
 #include "core/app_storage.h"
 #include "security/auth_policy.h"
 #include "database/server_store.h"
+#include "server/cloud/diagnostics.h"
 #include "server/cloud/proxy.h"
 #include "server/http/protocol.h"
 #include "server/owner.h"
@@ -169,6 +170,40 @@ private:
     QHash<QString, int> pending_;
     int total_ = 0;
 };
+
+int serve(QCoreApplication &app)
+{
+    const auto port = qEnvironmentVariable("AEGIS_PORT", "8080").toUShort();
+    if (!port)
+        throw std::runtime_error("Проверьте AEGIS_PORT.");
+    QTemporaryDir scratch;
+    if (!scratch.isValid())
+        throw std::runtime_error("Не удалось подготовить временный каталог HTTP.");
+    auto &server = drogon::app();
+    server.disableSigtermHandling().setThreadNum(1).setMaxConnectionNum(128)
+        .setMaxConnectionNumPerIP(96).setIdleConnectionTimeout(10)
+        .setKeepaliveRequestsNumber(64).setPipeliningRequestsNumber(2)
+        .setClientMaxBodySize(8192).setClientMaxMemoryBodySize(8192)
+        .enableCompressedRequest(false).enableGzip(false).enableBrotli(false)
+        .setDocumentRoot("/app/empty").setUploadPath(scratch.path().toStdString())
+        .setImplicitPageEnable(false).enableServerHeader(false)
+        .addListener(qgetenv("AEGIS_CONTAINER") == "1" ? "0.0.0.0" : "127.0.0.1", port);
+    std::signal(SIGTERM, stop);
+    std::signal(SIGINT, stop);
+    QTimer shutdown;
+    QObject::connect(&shutdown, &QTimer::timeout, &app, [&] {
+        if (stopping && server.isRunning())
+            server.quit();
+    });
+    shutdown.start(100);
+    std::thread network([&] {
+        server.run();
+        QMetaObject::invokeMethod(&app, &QCoreApplication::quit, Qt::QueuedConnection);
+    });
+    app.exec();
+    network.join();
+    return stopping ? 0 : 1;
+}
 }
 
 int main(int argc, char **argv)
@@ -177,8 +212,19 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     app.setApplicationName("AegisAuthCloud");
     try {
-        if (geteuid() == 0 || sodium_init() < 0)
-            throw std::runtime_error("Требуется непривилегированный пользователь и Libsodium.");
+        if (geteuid() == 0)
+            throw std::runtime_error("Требуется непривилегированный пользователь.");
+        const auto diagnostics = qgetenv("AEGIS_PROXY_DIAGNOSTICS");
+        if (diagnostics == "1") {
+            qunsetenv("AEGIS_INIT_PASSWORD");
+            qunsetenv("AEGIS_INIT_OWNER");
+            registerProxyDiagnostics();
+            return serve(app);
+        }
+        if (!diagnostics.isEmpty() && diagnostics != "0")
+            throw std::runtime_error("AEGIS_PROXY_DIAGNOSTICS принимает 0 или 1.");
+        if (sodium_init() < 0)
+            throw std::runtime_error("Ошибка инициализации Libsodium.");
         const ProxyPolicy policy;
         StorageLock lock;
         auto store = openStore();
@@ -198,41 +244,13 @@ int main(int argc, char **argv)
         });
         maintenance.start(60000);
 
-        const auto port = qEnvironmentVariable("AEGIS_PORT", "8080").toUShort();
-        if (!port)
-            throw std::runtime_error("Проверьте AEGIS_PORT.");
-        QTemporaryDir scratch;
-        if (!scratch.isValid())
-            throw std::runtime_error("Не удалось подготовить временный каталог HTTP.");
-        auto &server = drogon::app();
-        server.disableSigtermHandling().setThreadNum(1).setMaxConnectionNum(128)
-            .setMaxConnectionNumPerIP(96).setIdleConnectionTimeout(10)
-            .setKeepaliveRequestsNumber(64).setPipeliningRequestsNumber(2)
-            .setClientMaxBodySize(8192).setClientMaxMemoryBodySize(8192)
-            .enableCompressedRequest(false).enableGzip(false).enableBrotli(false)
-            .setDocumentRoot("/app/empty").setUploadPath(scratch.path().toStdString())
-            .setImplicitPageEnable(false).enableServerHeader(false)
-            .setLogLevel(trantor::Logger::kError)
+        drogon::app().setLogLevel(trantor::Logger::kError)
             .registerPreRoutingAdvice([&](const drogon::HttpRequestPtr &req,
                                            drogon::AdviceCallback &&reply,
                                            drogon::AdviceChainCallback &&) {
                 gateway.handle(req, std::move(reply));
-            }).addListener(qgetenv("AEGIS_CONTAINER") == "1" ? "0.0.0.0" : "127.0.0.1", port);
-        std::signal(SIGTERM, stop);
-        std::signal(SIGINT, stop);
-        QTimer shutdown;
-        QObject::connect(&shutdown, &QTimer::timeout, &app, [&] {
-            if (stopping && server.isRunning())
-                server.quit();
-        });
-        shutdown.start(100);
-        std::thread network([&] {
-            server.run();
-            QMetaObject::invokeMethod(&app, &QCoreApplication::quit, Qt::QueuedConnection);
-        });
-        app.exec();
-        network.join();
-        return stopping ? 0 : 1;
+            });
+        return serve(app);
     } catch (const std::exception &e) {
         QTextStream(stderr) << e.what() << Qt::endl;
         return 1;

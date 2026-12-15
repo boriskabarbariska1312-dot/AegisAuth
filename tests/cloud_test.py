@@ -21,6 +21,7 @@ if IMAGE:
     sys.argv.pop(1)
 TARGET = sys.argv.pop(1)
 DOMAIN = "demo.example.test"
+DIAGNOSTIC_PATH = "/__proxy/health"
 HOST = "127.0.0.1"
 PASSWORD = secrets.token_hex(22)
 REPLACEMENT = secrets.token_hex(22)
@@ -75,6 +76,7 @@ class Cloud(unittest.TestCase):
                                AEGIS_PROXY_CIDRS="127.0.0.1/32", AEGIS_CONTAINER="0", AEGIS_REAL_IP="0")
         cls.environment.pop("AEGIS_INIT_OWNER", None)
         cls.environment.pop("AEGIS_INIT_PASSWORD", None)
+        cls.environment.pop("AEGIS_PROXY_DIAGNOSTICS", None)
         if IMAGE:
             cls.volume = docker("volume", "create", "aa-test-" + secrets.token_hex(8))
             cls.addClassCleanup(docker, "volume", "rm", cls.volume)
@@ -83,14 +85,23 @@ class Cloud(unittest.TestCase):
         cls.db = cls.base/"state/AegisAuthCloud/server.sqlite3"
         cls.pepper = cls.base/"config/AegisAuthCloud/pepper.key"
 
-    def start(self, password=None, real=False):
+    def start(self, password=None, real=False, diagnostics=False):
         env = dict(self.environment, AEGIS_REAL_IP="1" if real else "0")
+        if diagnostics:
+            env.pop("AEGIS_PROXY_CIDRS")
+            env.update(AEGIS_PROXY_DIAGNOSTICS="1", XDG_DATA_HOME=str(self.base/"diag-data"),
+                       XDG_CONFIG_HOME=str(self.base/"diag-config"))
         if password:
             env.update(AEGIS_INIT_OWNER="Teacher", AEGIS_INIT_PASSWORD=password)
         self.log = self.base/"process.log"
         if IMAGE:
-            args = ["run", "-d", "-p", "127.0.0.1::8080", "-v", self.volume + ":/data"]
-            for name in ("AEGIS_HOST", "AEGIS_PROXY_CIDRS", "AEGIS_REAL_IP", "AEGIS_INIT_OWNER", "AEGIS_INIT_PASSWORD"):
+            args = ["run", "-d", "-p", "127.0.0.1::8080"]
+            if diagnostics:
+                args += ["--read-only", "--tmpfs", "/tmp"]
+            else:
+                args += ["-v", self.volume + ":/data"]
+            for name in ("AEGIS_HOST", "AEGIS_PROXY_CIDRS", "AEGIS_PROXY_DIAGNOSTICS",
+                         "AEGIS_REAL_IP", "AEGIS_INIT_OWNER", "AEGIS_INIT_PASSWORD"):
                 if name in env:
                     args += ["-e", name]
             self.container = docker(*args, TARGET, env=env)
@@ -106,7 +117,7 @@ class Cloud(unittest.TestCase):
         self.addCleanup(self.stop)
         for _ in range(90):
             try:
-                if self.call("health")[0] == 200:
+                if self.call("health")[0] == (404 if diagnostics else 200):
                     return
             except (OSError, http.client.HTTPException):
                 pass
@@ -131,6 +142,7 @@ class Cloud(unittest.TestCase):
             self.assertFalse(value.encode() in log, "Секрет присутствует в журнале")
         self.assertEqual(status, 0, log.decode(errors="replace"))
         self.assertFalse(b"runtime error:" in log or b"QSqlDatabase:" in log)
+        return log.decode(errors="replace")
 
     def call(self, action, fields=None, cookie="", extra=None, context=None, source=HOST):
         headers = {"Host": DOMAIN, "Origin": "https://" + DOMAIN, "Cookie": cookie,
@@ -190,16 +202,59 @@ class Cloud(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertFalse(PASSWORD.encode() in result.stdout + result.stderr)
 
+    def test_diagnostics(self):
+        self.cookies = [secrets.token_hex(24)]
+        self.start(PASSWORD, diagnostics=True)
+        if IMAGE:
+            self.assertEqual(docker("exec", self.container, "ls", "-A", "/data"), "")
+            self.assertEqual(docker("exec", self.container, "grep", "^Uid:", "/proc/1/status").split()[1], "10001")
+        for path in ("/", "/js/app.js", "/api/me", "/api/health", DIAGNOSTIC_PATH + "?token=" + PASSWORD):
+            self.assertEqual(self.call(path)[0], 404)
+        for path in ("/api/login", "/api/register", DIAGNOSTIC_PATH):
+            self.assertEqual(self.call(path, {"password": PASSWORD})[0], 404)
+        self.assertEqual(self.call(DIAGNOSTIC_PATH, extra={"Host": REPLACEMENT})[0], 404)
+
+        code, headers, body = self.call(DIAGNOSTIC_PATH, cookie="__Host-AA=" + self.cookies[0],
+                                        extra={"Authorization": "Bearer " + REPLACEMENT,
+                                               "X-Forwarded-For": "192.0.2.222"})
+        self.assertEqual((code, body), (200, b'{"ok":true}'))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertNotIn("Set-Cookie", headers)
+        self.assertEqual(request(self.port, DIAGNOSTIC_PATH, headers={"Host": DOMAIN})[0], 200)
+        self.assertEqual(self.call(DIAGNOSTIC_PATH, extra={"X-Forwarded-Proto": "http",
+                                                         "X-Real-IP": "2001:db8::1"})[0], 200)
+        self.assertEqual(self.call(DIAGNOSTIC_PATH, extra={"X-Forwarded-Proto": REPLACEMENT,
+                                                         "X-Real-IP": PASSWORD})[0], 200)
+        for n in range(8):
+            self.assertEqual(self.call(DIAGNOSTIC_PATH, extra={"X-Real-IP": f"192.0.2.{n}"})[0], 200)
+        code, headers, _ = self.call(DIAGNOSTIC_PATH, extra={"X-Real-IP": "192.0.2.99"})
+        self.assertEqual(code, 429)
+        self.assertEqual(headers["Retry-After"], "60")
+        log = self.stop()
+        self.assertEqual(log.count("proxy-diagnostics peer="), 12)
+        peer = self.environment["AEGIS_PROXY_CIDRS"].split("/")[0]
+        self.assertIn(f"peer={peer} Host={DOMAIN} X-Forwarded-Proto=https X-Real-IP=192.0.2.1", log)
+        self.assertIn("X-Forwarded-Proto=missing X-Real-IP=missing", log)
+        self.assertIn("X-Forwarded-Proto=http X-Real-IP=2001:db8::1", log)
+        self.assertIn("X-Forwarded-Proto=invalid X-Real-IP=invalid", log)
+        self.assertNotIn("192.0.2.222", log)
+        self.assertNotIn("192.0.2.99", log)
+        self.assertFalse((self.base/"diag-data").exists() or (self.base/"diag-config").exists())
+
     def test_deployment(self):
         self.cookies = []
         self.login = {"username": "Teacher", "password": PASSWORD}
         if not IMAGE:
             self.expect_start_failure()
             self.expect_start_failure(AEGIS_HOST="bad/path")
-            self.expect_start_failure(AEGIS_PROXY_CIDRS="")
+            self.expect_start_failure(AEGIS_PROXY_CIDRS="", AEGIS_INIT_OWNER="Teacher", AEGIS_INIT_PASSWORD=PASSWORD)
+            self.expect_start_failure(AEGIS_PROXY_DIAGNOSTICS="yes", AEGIS_INIT_OWNER="Teacher",
+                                      AEGIS_INIT_PASSWORD=PASSWORD)
+            self.expect_start_failure(AEGIS_PROXY_DIAGNOSTICS="1", AEGIS_HOST="bad/path")
             self.expect_start_failure(AEGIS_PROXY_CIDRS="0.0.0.0/0")
             self.assertFalse(self.db.exists() or self.pepper.exists())
         self.start(PASSWORD)
+        self.assertEqual(self.call(DIAGNOSTIC_PATH)[0], 404)
         initial = self.fingerprints()
         if IMAGE:
             history = docker("history", "--no-trunc", TARGET) + docker("image", "inspect", TARGET)

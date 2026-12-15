@@ -4,12 +4,18 @@
 #include <QRegularExpression>
 #include <sodium.h>
 
-ProxyPolicy::ProxyPolicy() : host(qgetenv("AEGIS_HOST")), signingKey_(Web::secret())
+QByteArray ProxyPolicy::configuredHost()
 {
+    const auto host = qgetenv("AEGIS_HOST");
     static const QRegularExpression domain(
         R"(\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\z)");
     if (host.size() > 253 || !domain.match(QString::fromLatin1(host)).hasMatch())
         throw std::runtime_error("Задайте AEGIS_HOST без схемы, пути и порта.");
+    return host;
+}
+
+ProxyPolicy::ProxyPolicy() : host(configuredHost()), signingKey_(Web::secret())
+{
     for (const auto &cidr : qEnvironmentVariable("AEGIS_PROXY_CIDRS").split(',')) {
         const auto network = QHostAddress::parseSubnet(cidr.trimmed());
         if (network.first.isNull() || network.second <= 0 || !cidr.contains('/'))

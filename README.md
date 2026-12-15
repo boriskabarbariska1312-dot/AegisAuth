@@ -7,7 +7,9 @@
 
 - **AegisAuthCloud** — демонстрационный вариант на Drogon за HTTPS-прокси.
   [Настройка, секреты, команды публикации и проверки Amvera](docs/AMVERA.md).
-  Включается отдельно. Публиковать порт приложения напрямую нельзя.
+  [Диагностика прокси без базы и входа](docs/PROXY_DIAGNOSTICS.md)
+  включается только через AEGIS_PROXY_DIAGNOSTICS=1. Публиковать порт
+  приложения напрямую нельзя.
 
 - **AegisAuthServer** обслуживает браузеры по HTTPS на ноутбуке владельца.
   [Настройка и запуск](docs/SERVER_GUIDE.md) · [Мобильная сеть](docs/DEPLOYMENT.md) ·
@@ -27,7 +29,8 @@ docker build -t aegisauth-amvera:local .
 python3 tests/cloud_test.py --image aegisauth-amvera:local -v
 ```
 
-Тест использует отдельный том и три последовательных запуска. Для
+Тест проверяет три запуска на одном временном томе и отдельно запускает
+диагностику без тома с файловой системой только для чтения. Для
 обычной сборки всех целей на Ubuntu 26.04 дополнительно установите
 `libdrogon-dev libtrantor-dev libjsoncpp-dev` и передайте
 `-DAEGIS_CLOUD=ON` в CMake. Облачный режим добавляет тест cloud.proxy.
