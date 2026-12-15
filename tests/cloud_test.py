@@ -77,6 +77,7 @@ class Cloud(unittest.TestCase):
         cls.environment.pop("AEGIS_INIT_OWNER", None)
         cls.environment.pop("AEGIS_INIT_PASSWORD", None)
         cls.environment.pop("AEGIS_PROXY_DIAGNOSTICS", None)
+        cls.environment.pop("AEGIS_RECOVER_EMPTY", None)
         if IMAGE:
             cls.volume = docker("volume", "create", "aa-test-" + secrets.token_hex(8))
             cls.addClassCleanup(docker, "volume", "rm", cls.volume)
@@ -201,6 +202,98 @@ class Cloud(unittest.TestCase):
                                 timeout=5, capture_output=True)
         self.assertEqual(result.returncode, 1)
         self.assertFalse(PASSWORD.encode() in result.stdout + result.stderr)
+
+    def test_empty_recovery(self):
+        self.cookies = []
+        self.environment = dict(self.environment, XDG_DATA_HOME=str(self.base/"recovery-state"),
+                                XDG_CONFIG_HOME=str(self.base/"recovery-config"))
+        self.db = self.base/"recovery-state/AegisAuthCloud/server.sqlite3"
+        self.pepper = self.base/"recovery-config/AegisAuthCloud/pepper.key"
+        if IMAGE:
+            self.volume = docker("volume", "create", "aa-recovery-" + secrets.token_hex(8))
+            self.addCleanup(docker, "volume", "rm", self.volume)
+            mount = ["run", "--rm", "--network", "none", "-v", self.volume + ":/data"]
+
+        def once(recover, expected, **extra):
+            env = dict(self.environment, AEGIS_INIT_OWNER="Teacher", AEGIS_INIT_PASSWORD=PASSWORD,
+                       AEGIS_RECOVER_EMPTY=str(int(recover)), **extra)
+            cmd = [TARGET]
+            if IMAGE:
+                cmd = ["docker", *mount]
+                for key in ("AEGIS_HOST", "AEGIS_PROXY_CIDRS", "AEGIS_INIT_OWNER",
+                            "AEGIS_INIT_PASSWORD", "AEGIS_RECOVER_EMPTY"):
+                    cmd += ["-e", key]
+                cmd += [TARGET]
+            result = subprocess.run(cmd, env=env, timeout=15, capture_output=True)
+            log = result.stdout + result.stderr
+            self.assertFalse(PASSWORD.encode() in log)
+            self.assertEqual(result.returncode, expected, log.decode(errors="replace"))
+            self.assertNotIn(b"QSqlDatabase:", log)
+            return log.decode()
+
+        # Временная ссылка в тестовом каталоге прерывает запуск после создания схемы.
+        if IMAGE:
+            docker(*mount, "--entrypoint", "/bin/sh", TARGET, "-ec",
+                   "install -d -m 0700 -o 10001 -g 10001 /data/config && ln -s /tmp /data/config/AegisAuthCloud")
+        else:
+            self.pepper.parent.parent.mkdir()
+            self.pepper.parent.symlink_to(self.base)
+        once(False, 1)
+        if IMAGE:
+            docker(*mount, "--entrypoint", "/bin/sh", TARGET, "-ec",
+                   "test -L /data/config/AegisAuthCloud && unlink /data/config/AegisAuthCloud")
+        else:
+            self.pepper.parent.unlink()
+        self.assertIn("Неполное хранилище", once(False, 1))
+        if not IMAGE:
+            original = self.db.read_bytes()
+            backup = self.db.parent/"first-init-backup/server.sqlite3"
+            once(True, 1, AEGIS_PROXY_DIAGNOSTICS="1")
+            for sql in ("INSERT INTO audit_log(at,event) VALUES(1,'test')",
+                        "INSERT INTO users(username,password_hash,created) VALUES('Demo','fixture',1)",
+                        "INSERT INTO rate_limits VALUES(1,'demo','client','Demo')",
+                        "INSERT INTO sqlite_sequence VALUES('users',1)",
+                        "CREATE TABLE unknown(value TEXT)", "PRAGMA application_id=123"):
+                with sqlite3.connect(self.db) as db:
+                    db.execute(sql)
+                db.close()
+                before = self.db.read_bytes()
+                once(True, 1)
+                self.assertTrue(before == self.db.read_bytes())
+                self.assertFalse(self.pepper.exists() or backup.exists())
+                self.db.write_bytes(original)
+            backup.parent.mkdir()
+            backup.write_bytes(b"preserve")
+            backup.chmod(0o600)
+            once(True, 1)
+            self.assertEqual(backup.read_bytes(), b"preserve")
+            self.assertFalse(self.pepper.exists())
+            backup.write_bytes(original)
+
+        self.assertIn("Восстановление завершено", once(True, 0))
+        self.assertIn("есть данные", once(True, 1))
+        self.start()
+        client = self.cookie(self.call("/"))
+        self.cookie(self.call("login", {"username": "Teacher", "password": PASSWORD}, client))
+        fingerprint = self.fingerprints()
+        if IMAGE:
+            attrs = docker("exec", self.container, "stat", "-c", "%u:%a",
+                           "/data/state/AegisAuthCloud/first-init-backup/server.sqlite3")
+            self.assertEqual(attrs, "10001:600")
+        self.stop()
+        if not IMAGE:
+            self.assertTrue(backup.read_bytes() == original)
+            # Потеря ключа с существующими записями не разрешает повторную настройку.
+            self.pepper.rename(self.pepper.with_suffix(".saved"))
+            once(True, 1)
+            self.assertFalse(self.pepper.exists())
+            self.pepper.with_suffix(".saved").rename(self.pepper)
+            # Сбой после сохранения ключа, до транзакции владельца.
+            self.db.write_bytes(original)
+            once(False, 1)
+            once(True, 0)
+            self.assertTrue(fingerprint == self.pepper.read_bytes())
+            self.assertTrue(fingerprint == (self.pepper.parent/"first-init-backup/pepper.key").read_bytes())
 
     def test_diagnostics(self):
         self.cookies = [secrets.token_hex(24)]

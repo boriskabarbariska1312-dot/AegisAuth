@@ -10,12 +10,45 @@
 
 #include <array>
 #include <barrier>
+#include <cerrno>
+#include <unistd.h>
+#include <sys/wait.h>
 #include <csignal>
 #include <cstdlib>
 #include <future>
 #include <memory>
 #include <sys/resource.h>
 #include <sys/stat.h>
+
+namespace {
+int renameError = 0;
+int linkError = 0;
+bool stopAfterLink = false;
+}
+
+extern "C" int __real_renameat2(int, const char *, int, const char *, unsigned);
+extern "C" int __real_linkat(int, const char *, int, const char *, int);
+
+extern "C" int __wrap_renameat2(int from, const char *source, int to, const char *dest, unsigned flags)
+{
+    if (renameError) {
+        errno = renameError;
+        return -1;
+    }
+    return __real_renameat2(from, source, to, dest, flags);
+}
+
+extern "C" int __wrap_linkat(int from, const char *source, int to, const char *dest, int flags)
+{
+    if (linkError) {
+        errno = linkError;
+        return -1;
+    }
+    const int result = __real_linkat(from, source, to, dest, flags);
+    if (result == 0 && stopAfterLink)
+        ::_exit(88);
+    return result;
+}
 
 using namespace TestSupport;
 
@@ -361,6 +394,69 @@ void concurrentPepper()
     check(before.st_ino == after.st_ino && after.st_size == 64);
 }
 
+void linkPepper()
+{
+    renameError = EOPNOTSUPP;
+    const auto hash = testHash();
+    check(!hash.isEmpty() && permissions(pepperPath) == 0600);
+    const auto name = QFile::encodeName(pepperPath);
+    const auto other = name + ".unrelated";
+    check(::link(name.constData(), other.constData()) == 0);
+    expectError([] { testHash(); });
+    check(QFile::exists(other));
+    check(::unlink(other.constData()) == 0);
+    // Похожее имя другого inode не должно быть затронуто при чтении ключа.
+    QFile unrelated(pepperPath + ".pending.123456");
+    check(unrelated.open(QIODevice::NewOnly | QIODevice::WriteOnly));
+    unrelated.close();
+    check(!testHash().isEmpty() && unrelated.exists());
+}
+
+void linkCrash()
+{
+    const auto child = ::fork();
+    check(child >= 0);
+    if (!child) {
+        renameError = ENOSYS;
+        stopAfterLink = true;
+        testHash();
+        ::_exit(1);
+    }
+    int status = 0;
+    check(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 88);
+    const auto path = QFile::encodeName(pepperPath);
+    struct stat before {}, after {};
+    check(::lstat(path.constData(), &before) == 0 && before.st_nlink == 2);
+    PasswordHasher reopened(configDir, PasswordHasher::PepperPolicy::RequireExisting);
+    check(::lstat(path.constData(), &after) == 0 && after.st_nlink == 1 && before.st_ino == after.st_ino);
+    check(QDir(configDir).entryList(QDir::Files) == QStringList{"pepper.key"});
+    const auto password = testPassword();
+    check(reopened.verify(password, reopened.hash(password)));
+}
+
+void linkErrors()
+{
+    for (const auto error : {EACCES, EIO, EOPNOTSUPP}) {
+        renameError = error;
+        linkError = EOPNOTSUPP;
+        try {
+            testHash();
+            check(false);
+        } catch (const std::runtime_error &e) {
+            const QByteArray message(e.what());
+            check(message.contains(error == EOPNOTSUPP ? "linkat" : "renameat2"));
+            check(message.contains("errno=" + QByteArray::number(error) + ", "));
+        }
+        check(!QFile::exists(pepperPath) && QDir(configDir).isEmpty());
+    }
+}
+
+void linkConcurrent()
+{
+    renameError = EINVAL;
+    concurrentPepper();
+}
+
 void unsafePepper()
 {
     {
@@ -390,7 +486,9 @@ int main(int argc, char *argv[])
         {"passwords", passwords}, {"salt_pepper", saltAndPepper}, {"restart", restart},
         {"missing_pepper", missingPepper}, {"damaged_pepper", damagedPepper},
         {"unsafe_pepper", unsafePepper}, {"ascii_unique", asciiUniqueness},
-        {"interrupted_pepper", interruptedPepper}, {"concurrent_pepper", concurrentPepper}
+        {"interrupted_pepper", interruptedPepper}, {"concurrent_pepper", concurrentPepper},
+        {"link_pepper", linkPepper}, {"link_crash", linkCrash}, {"link_errors", linkErrors},
+        {"link_concurrent", linkConcurrent}
     };
     try {
         isolate(sandbox);

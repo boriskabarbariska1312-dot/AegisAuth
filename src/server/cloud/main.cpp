@@ -5,13 +5,13 @@
 #include "database/server_store.h"
 #include "server/cloud/diagnostics.h"
 #include "server/cloud/proxy.h"
+#include "server/cloud/recovery.h"
 #include "server/http/protocol.h"
 #include "server/owner.h"
 #include "server/sessions/sessions.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
-#include <QFileInfo>
 #include <QMutex>
 #include <QScopeGuard>
 #include <QStandardPaths>
@@ -26,7 +26,7 @@ namespace {
 volatile sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 
-std::unique_ptr<ServerStore> openStore()
+std::unique_ptr<ServerStore> openStore(bool recovery)
 {
     auto password = qgetenv("AEGIS_INIT_PASSWORD");
     const auto wipe = qScopeGuard([&] { sodium_memzero(password.data(), password.size()); });
@@ -34,16 +34,21 @@ std::unique_ptr<ServerStore> openStore()
     const auto name = qEnvironmentVariable("AEGIS_INIT_OWNER");
     const auto data = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     const auto config = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    const bool hasDatabase = QFileInfo::exists(data + "/server.sqlite3");
-    const bool hasPepper = QFileInfo::exists(config + "/pepper.key");
-    if (hasDatabase != hasPepper)
+    const auto database = data + "/server.sqlite3";
+    const auto pepper = config + "/pepper.key";
+    const bool hasDatabase = storageFileExists(database);
+    const bool hasPepper = storageFileExists(pepper);
+    if (!recovery && hasDatabase != hasPepper)
         throw std::runtime_error("Неполное хранилище. Восстановите базу и исходный Pepper.");
     // Не создаём даже пустые файлы при ошибочной первичной конфигурации.
-    if (!hasDatabase && (!AuthPolicy::validUsername(name) || !password.isValidUtf8()
-                         || !AuthPolicy::validPassword(QString::fromUtf8(password))))
+    const bool initialize = recovery || !hasDatabase;
+    if (initialize && (!AuthPolicy::validUsername(name) || !password.isValidUtf8()
+                       || !AuthPolicy::validPassword(QString::fromUtf8(password))))
         throw std::runtime_error("Проверьте AEGIS_INIT_OWNER и секрет AEGIS_INIT_PASSWORD.");
+    if (recovery)
+        prepareEmptyRecovery(database, pepper);
     auto store = std::make_unique<ServerStore>();
-    if (!hasDatabase) {
+    if (initialize) {
         createInitialOwner(*store, name, password);
         qInfo("Владелец создан. Удалите параметры инициализации и перезапустите контейнер.");
     } else if (!password.isEmpty()) {
@@ -215,6 +220,10 @@ int main(int argc, char **argv)
         if (geteuid() == 0)
             throw std::runtime_error("Требуется непривилегированный пользователь.");
         const auto diagnostics = qgetenv("AEGIS_PROXY_DIAGNOSTICS");
+        const auto recovery = qgetenv("AEGIS_RECOVER_EMPTY");
+        if ((!recovery.isEmpty() && recovery != "0" && recovery != "1")
+            || (recovery == "1" && diagnostics == "1"))
+            throw std::runtime_error("AEGIS_RECOVER_EMPTY принимает 0 или 1 и несовместим с диагностикой.");
         if (diagnostics == "1") {
             qunsetenv("AEGIS_INIT_PASSWORD");
             qunsetenv("AEGIS_INIT_OWNER");
@@ -225,9 +234,15 @@ int main(int argc, char **argv)
             throw std::runtime_error("AEGIS_PROXY_DIAGNOSTICS принимает 0 или 1.");
         if (sodium_init() < 0)
             throw std::runtime_error("Ошибка инициализации Libsodium.");
+        if (recovery == "1") {
+            StorageLock lock;
+            openStore(true);
+            qInfo("Восстановление завершено без запуска HTTP. Удалите AEGIS_RECOVER_EMPTY.");
+            return 0;
+        }
         const ProxyPolicy policy;
         StorageLock lock;
-        auto store = openStore();
+        auto store = openStore(false);
         Gateway gateway(*store, policy);
         auto cleanup = [&] {
             const auto now = QDateTime::currentSecsSinceEpoch();

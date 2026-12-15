@@ -13,6 +13,7 @@ class ServerStore final
 
 public:
     ServerStore();
+    static void checkEmptyInitialization(const QString &path);
     void requireOwner();
     QSqlQuery run(const QString &sql, const QVariantList &values = {});
     QVariant scalar(const QString &sql, const QVariantList &values = {});

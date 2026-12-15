@@ -1,4 +1,5 @@
 #include "security/private_directory.h"
+#include "security/system_error.h"
 
 #include <QDir>
 #include <QFile>
@@ -22,16 +23,19 @@ void ensurePrivateDirectory(const QString &path)
 
     const auto name = QFile::encodeName(path);
     if (::mkdir(name.constData(), 0700) != 0 && errno != EEXIST) {
-        throw std::runtime_error("Не удалось создать каталог приложения.");
+        throwSystemFailure("mkdir каталога приложения");
     }
 
     const int fd = ::open(name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
-        throw std::runtime_error("Каталог приложения недоступен или является ссылкой.");
+        throwSystemFailure("open каталога приложения без символических ссылок");
     }
     const auto closeDirectory = qScopeGuard([fd] { ::close(fd); });
     struct stat info {};
-    if (::fstat(fd, &info) != 0 || info.st_uid != ::geteuid() || ::fchmod(fd, 0700) != 0) {
-        throw std::runtime_error("Не удалось ограничить доступ к каталогу приложения.");
-    }
+    if (::fstat(fd, &info) != 0)
+        throwSystemFailure("fstat каталога приложения");
+    if (info.st_uid != ::geteuid())
+        throw std::runtime_error("Другой владелец каталога приложения.");
+    if (::fchmod(fd, 0700) != 0)
+        throwSystemFailure("fchmod каталога приложения");
 }

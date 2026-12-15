@@ -1,7 +1,9 @@
 #include "database/server_store.h"
 
+#include <QScopeGuard>
 #include <QSqlError>
 #include <QStandardPaths>
+#include <QUuid>
 
 namespace {
 void migrateServer(QSqlDatabase &db)
@@ -97,6 +99,48 @@ ServerStore::ServerStore()
                 database_.hasUsers() ? PasswordHasher::PepperPolicy::RequireExisting
                                      : PasswordHasher::PepperPolicy::CreateIfMissing)
 {
+}
+
+void ServerStore::checkEmptyInitialization(const QString &path)
+{
+    const auto source = QUuid::createUuid().toString();
+    const auto reference = QUuid::createUuid().toString();
+    const auto cleanup = qScopeGuard([&] {
+        QSqlDatabase::removeDatabase(source);
+        QSqlDatabase::removeDatabase(reference);
+    });
+    auto db = QSqlDatabase::addDatabase("QSQLITE", source);
+    db.setConnectOptions("QSQLITE_OPEN_READONLY");
+    db.setDatabaseName(path);
+    auto empty = QSqlDatabase::addDatabase("QSQLITE", reference);
+    empty.setDatabaseName(":memory:");
+    if (!db.open() || !empty.open() || !db.transaction())
+        throw std::runtime_error("Не удалось открыть базу для проверки восстановления.");
+    // Эталон формируется только в памяти. Не выполняем миграцию проверяемой базы.
+    migrateServer(empty);
+    auto rows = [](QSqlDatabase &connection, const QString &sql) {
+        QSqlQuery query(connection);
+        if (!query.exec(sql))
+            throw std::runtime_error("Не удалось проверить исходную базу SQLite.");
+        QStringList values;
+        while (ServerStore::next(query))
+            values.append(query.value(0).toString());
+        return values;
+    };
+    rows(db, "PRAGMA trusted_schema=OFF");
+    const QString schema = "SELECT quote(type)||quote(name)||quote(tbl_name)||quote(sql) "
+                           "FROM sqlite_schema ORDER BY type,name";
+    if (rows(db, "PRAGMA application_id") != QStringList{"1094799955"}
+        || rows(db, "PRAGMA user_version") != QStringList{"1"}
+        || rows(db, "PRAGMA journal_mode") != QStringList{"delete"}
+        || rows(db, schema) != rows(empty, schema)
+        || rows(db, "PRAGMA integrity_check") != QStringList{"ok"})
+        throw std::runtime_error("Восстановление отклонено. Проверьте схему и целостность базы.");
+    for (const QString table : {"users", "login_attempts", "audit_log", "sessions",
+                                 "admin_invitations", "rate_limits", "sqlite_sequence"}) {
+        if (!rows(db, "SELECT 1 FROM " + table + " LIMIT 1").isEmpty())
+            throw std::runtime_error("Восстановление отклонено. В базе есть данные.");
+    }
 }
 
 void ServerStore::requireOwner()

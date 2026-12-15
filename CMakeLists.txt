@@ -88,10 +88,13 @@ if(BUILD_TESTING)
 
     add_executable(storage_test tests/storage_test.cpp)
     target_link_libraries(storage_test PRIVATE aegis_storage)
+    # Ошибки системных вызовов воспроизводятся только в тестовом исполняемом файле.
+    target_link_options(storage_test PRIVATE "LINKER:--wrap=renameat2" "LINKER:--wrap=linkat")
     foreach(scenario IN ITEMS create reopen constraints duplicate foreign_keys history
             open_errors rollback io_errors passwords salt_pepper restart
             missing_pepper damaged_pepper unsafe_pepper
-            ascii_unique interrupted_pepper concurrent_pepper)
+            ascii_unique interrupted_pepper concurrent_pepper
+            link_pepper link_crash link_errors link_concurrent)
         add_test(NAME storage.${scenario} COMMAND storage_test ${scenario})
         set_tests_properties(storage.${scenario} PROPERTIES TIMEOUT 30)
     endforeach()
@@ -183,7 +186,7 @@ if(AEGIS_CLOUD)
     find_library(DROGON_LIB drogon REQUIRED)
     find_library(TRANTOR_LIB trantor REQUIRED)
     add_executable(AegisAuthCloud src/server/cloud/main.cpp src/server/cloud/proxy.cpp
-        src/server/cloud/diagnostics.cpp)
+        src/server/cloud/diagnostics.cpp src/server/cloud/recovery.cpp)
     target_include_directories(AegisAuthCloud SYSTEM PRIVATE ${DROGON_INCLUDE} ${JSONCPP_INCLUDE})
     target_link_libraries(AegisAuthCloud PRIVATE aegis_server ${DROGON_LIB} ${TRANTOR_LIB})
     aegis_web(AegisAuthCloud)

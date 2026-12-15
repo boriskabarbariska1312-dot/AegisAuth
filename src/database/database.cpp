@@ -1,6 +1,7 @@
 #include "database/database.h"
 #include "database/schema.h"
 #include "security/private_directory.h"
+#include "security/system_error.h"
 
 #include <QDir>
 #include <QFile>
@@ -22,14 +23,16 @@ void prepareDatabaseFile(const QString &path)
     const int fd = ::open(name.constData(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     if (fd >= 0) {
         if (::close(fd) != 0) {
-            throw std::runtime_error("Ошибка создания файла базы данных.");
+            throwSystemFailure("close нового файла базы данных");
         }
     } else if (errno != EEXIST) {
-        throw std::runtime_error("Не удалось создать файл базы данных.");
+        throwSystemFailure("open нового файла базы данных");
     }
 
     struct stat info {};
-    if (::lstat(name.constData(), &info) != 0 || !S_ISREG(info.st_mode)
+    if (::lstat(name.constData(), &info) != 0)
+        throwSystemFailure("lstat файла базы данных");
+    if (!S_ISREG(info.st_mode)
         || info.st_uid != ::geteuid() || info.st_nlink != 1 || (info.st_mode & 07777) != 0600) {
         throw std::runtime_error("Проверьте владельца и права файла SQLite. Требуются права 0600.");
     }
