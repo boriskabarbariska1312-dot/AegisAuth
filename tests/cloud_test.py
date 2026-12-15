@@ -1,0 +1,269 @@
+"""Проверки Drogon на loopback и с реальным Docker-томом. Внешних запросов нет."""
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+IMAGE = sys.argv[1] == "--image"
+if IMAGE:
+    sys.argv.pop(1)
+TARGET = sys.argv.pop(1)
+DOMAIN = "demo.example.test"
+HOST = "127.0.0.1"
+PASSWORD = secrets.token_hex(22)
+REPLACEMENT = secrets.token_hex(22)
+
+
+def docker(*args, env=None):
+    result = subprocess.run(["docker", *args], env=env, capture_output=True, timeout=30)
+    if result.returncode:
+        raise RuntimeError("Ошибка Docker при операции " + args[0])
+    return result.stdout.decode().strip()
+
+
+def request(port, path, body=None, headers=None, context=None, source=HOST):
+    if context:
+        client = http.client.HTTPSConnection(HOST, port, context=context, timeout=7)
+    else:
+        client = http.client.HTTPConnection(HOST, port, timeout=7, source_address=(source, 0))
+    try:
+        client.request("GET" if body is None else "POST", path, body, headers or {})
+        response = client.getresponse()
+        return response.status, response.headers, response.read()
+    finally:
+        client.close()
+
+
+class Ingress(http.server.BaseHTTPRequestHandler):
+    # Модель доверенного прокси. Всегда заменяет схему, реальный адрес и Host.
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        h = dict(self.headers)
+        h.update({"Host": DOMAIN, "X-Forwarded-Proto": "https", "X-Real-IP": self.client_address[0]})
+        code, headers, payload = request(self.server.backend, self.path, body, h)
+        self.send_response(code)
+        for name in ("Content-Type", "Set-Cookie", "Strict-Transport-Security"):
+            if name in headers:
+                self.send_header(name, headers[name])
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+class Cloud(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory(dir=Path.cwd())
+        cls.addClassCleanup(cls.directory.cleanup)
+        cls.base = Path(cls.directory.name)
+        cls.environment = dict(os.environ, TMPDIR=str(cls.base), XDG_CONFIG_HOME=str(cls.base/"config"),
+                               XDG_DATA_HOME=str(cls.base/"state"), AEGIS_HOST=DOMAIN,
+                               AEGIS_PROXY_CIDRS="127.0.0.1/32", AEGIS_CONTAINER="0", AEGIS_REAL_IP="0")
+        cls.environment.pop("AEGIS_INIT_OWNER", None)
+        cls.environment.pop("AEGIS_INIT_PASSWORD", None)
+        if IMAGE:
+            cls.volume = docker("volume", "create", "aa-test-" + secrets.token_hex(8))
+            cls.addClassCleanup(docker, "volume", "rm", cls.volume)
+            gateway = docker("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}")
+            cls.environment["AEGIS_PROXY_CIDRS"] = gateway + "/32"
+        cls.db = cls.base/"state/AegisAuthCloud/server.sqlite3"
+        cls.pepper = cls.base/"config/AegisAuthCloud/pepper.key"
+
+    def start(self, password=None, real=False):
+        env = dict(self.environment, AEGIS_REAL_IP="1" if real else "0")
+        if password:
+            env.update(AEGIS_INIT_OWNER="Teacher", AEGIS_INIT_PASSWORD=password)
+        self.log = self.base/"process.log"
+        if IMAGE:
+            args = ["run", "-d", "-p", "127.0.0.1::8080", "-v", self.volume + ":/data"]
+            for name in ("AEGIS_HOST", "AEGIS_PROXY_CIDRS", "AEGIS_REAL_IP", "AEGIS_INIT_OWNER", "AEGIS_INIT_PASSWORD"):
+                if name in env:
+                    args += ["-e", name]
+            self.container = docker(*args, TARGET, env=env)
+            self.port = int(docker("port", self.container, "8080/tcp").split(":")[-1])
+        else:
+            with socket.socket() as s:
+                s.bind((HOST, 0))
+                self.port = s.getsockname()[1]
+            env["AEGIS_PORT"] = str(self.port)
+            with self.log.open("wb") as log:
+                self.proc = subprocess.Popen([TARGET], env=env, stdout=log, stderr=log)
+        self.running = True
+        self.addCleanup(self.stop)
+        for _ in range(90):
+            try:
+                if self.call("health")[0] == 200:
+                    return
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(.08)
+        self.fail("Не получен ответ health")
+
+    def stop(self):
+        if not self.running:
+            return
+        self.running = False
+        if IMAGE:
+            docker("stop", "-t", "8", self.container)
+            status = int(docker("inspect", "-f", "{{.State.ExitCode}}", self.container))
+            log = subprocess.run(["docker", "logs", self.container], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, check=True).stdout
+            docker("rm", self.container)
+        else:
+            self.proc.terminate()
+            status = self.proc.wait(timeout=8)
+            log = self.log.read_bytes()
+        for value in (PASSWORD, REPLACEMENT, *self.cookies):
+            self.assertFalse(value.encode() in log, "Секрет присутствует в журнале")
+        self.assertEqual(status, 0, log.decode(errors="replace"))
+        self.assertFalse(b"runtime error:" in log or b"QSqlDatabase:" in log)
+
+    def call(self, action, fields=None, cookie="", extra=None, context=None, source=HOST):
+        headers = {"Host": DOMAIN, "Origin": "https://" + DOMAIN, "Cookie": cookie,
+                   "Content-Type": "application/json", "X-AegisAuth": "1", "X-Forwarded-Proto": "https",
+                   "X-Real-IP": "192.0.2.1"}
+        headers.update(extra or {})
+        body = None if fields is None else json.dumps(fields).encode()
+        path = action if action.startswith("/") else "/api/" + action
+        return request(self.port, path, body, headers, context, source)
+
+    def cookie(self, result):
+        status, h, _ = result
+        self.assertEqual(status, 200)
+        value = h["Set-Cookie"]
+        self.assertTrue(value and all(flag in value for flag in ("Secure", "HttpOnly", "SameSite=Strict", "Path=/")))
+        self.assertFalse("Domain" in value)
+        pair = value.split(";")[0]
+        self.cookies.append(pair.split("=")[1])
+        return pair
+
+    def fingerprints(self):
+        if IMAGE:
+            attrs = docker("exec", self.container, "stat", "-c", "%u:%a",
+                           "/data/state/AegisAuthCloud/server.sqlite3", "/data/config/AegisAuthCloud/pepper.key")
+            self.assertEqual(attrs.splitlines(), ["10001:600", "10001:600"])
+            uid = docker("exec", self.container, "grep", "^Uid:", "/proc/1/status")
+            self.assertEqual(uid.split()[1], "10001")
+            return docker("exec", self.container, "sha256sum", "/data/config/AegisAuthCloud/pepper.key")
+        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.pepper.stat().st_mode & 0o777, 0o600)
+        return self.pepper.read_bytes()
+
+    def tls_login(self, client):
+        subprocess.run([ROOT/"scripts/certificates.sh", HOST], env=self.environment, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        tls = self.base/"config/AegisAuthServer/tls"
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(tls/"server.crt", tls/"server.key")
+        ctx = ssl.create_default_context(cafile=str(tls/"ca.crt"))
+        with http.server.HTTPServer((HOST, 0), Ingress) as ingress:
+            ingress.socket = server_context.wrap_socket(ingress.socket, server_side=True)
+            ingress.backend, self.port = self.port, ingress.server_port
+            thread = threading.Thread(target=ingress.serve_forever)
+            thread.start()
+            try:
+                result = self.call("login", self.login, client, {"X-Forwarded-Proto": "http"}, ctx)
+                self.assertTrue(result[1]["Strict-Transport-Security"])
+                return self.cookie(result)
+            finally:
+                ingress.shutdown()
+                thread.join()
+                self.port = ingress.backend
+
+    def expect_start_failure(self, **variables):
+        result = subprocess.run([TARGET], env=dict(self.environment, **variables),
+                                timeout=5, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(PASSWORD.encode() in result.stdout + result.stderr)
+
+    def test_deployment(self):
+        self.cookies = []
+        self.login = {"username": "Teacher", "password": PASSWORD}
+        if not IMAGE:
+            self.expect_start_failure()
+            self.expect_start_failure(AEGIS_HOST="bad/path")
+            self.expect_start_failure(AEGIS_PROXY_CIDRS="")
+            self.expect_start_failure(AEGIS_PROXY_CIDRS="0.0.0.0/0")
+            self.assertFalse(self.db.exists() or self.pepper.exists())
+        self.start(PASSWORD)
+        initial = self.fingerprints()
+        if IMAGE:
+            history = docker("history", "--no-trunc", TARGET) + docker("image", "inspect", TARGET)
+            self.assertFalse(any(s in history for s in [PASSWORD, REPLACEMENT, "AEGIS_INIT_PASSWORD="]))
+            self.assertEqual(docker("exec", self.container, "ls", "-A", "/app").splitlines(),
+                             ["AegisAuthCloud", "empty", "start-cloud.sh"])
+        else:
+            try:
+                status = self.call("health", source="127.0.0.2")[0]
+            except (OSError, http.client.HTTPException):
+                pass  # Прокси отклонён ещё при установке соединения.
+            else:
+                self.assertEqual(status, 403)
+
+        code, headers, _ = self.call("/", extra={"X-Forwarded-Proto": "http"})
+        self.assertEqual(code, 308)
+        self.assertEqual(headers["Location"], "https://" + DOMAIN + "/")
+        for scheme in ("http", "http,https", ""):
+            self.assertEqual(self.call("login", {}, extra={"X-Forwarded-Proto": scheme})[0], 403)
+        for h in ({"Host": "elsewhere.invalid", "X-Forwarded-Host": DOMAIN},
+                  {"Origin": "https://other.test"}, {"Origin": "null"}, {"X-AegisAuth": ""}):
+            self.assertEqual(self.call("login", {}, extra=h)[0], 403)
+        self.assertEqual(self.call("login", {"padding": "a"*8200})[0], 413)
+        self.assertEqual(self.call("/data/config/AegisAuthCloud/pepper.key")[0], 404)
+        first, second = self.cookie(self.call("/")), self.cookie(self.call("/"))
+        self.assertFalse(first == second)
+        self.assertEqual(self.call("login", {}, first+"x")[0], 403)
+        session = self.tls_login(first)
+        self.assertTrue(session.startswith("__Host-AA="))
+        combined = first + "; " + session
+        self.assertEqual(self.call("me", cookie=combined)[0], 200)
+        self.assertEqual(self.call("logout", {}, combined, {"Origin": "https://other.test"})[0], 403)
+        self.assertEqual(self.call("me", cookie=combined)[0], 200)
+        for n in range(12):
+            self.assertEqual(self.call("register", {"username": f"Demo{n}", "password": PASSWORD}, first)[0], 202)
+        user = {"username": "Final", "password": PASSWORD}
+        spoof = {"X-Real-IP": "192.0.2.200", "X-Forwarded-For": "192.0.2.200", "Forwarded": "for=192.0.2.200"}
+        self.assertEqual(self.call("register", user, first, spoof)[0], 429)
+        self.assertEqual(self.call("register", user, second)[0], 202)
+        self.stop()
+
+        self.start(REPLACEMENT)
+        self.assertTrue(initial == self.fingerprints())
+        client = self.cookie(self.call("/"))
+        self.cookie(self.call("login", self.login, client))
+        self.cookie(self.call("login", user, client))
+        self.assertEqual(self.call("login", dict(self.login, password=REPLACEMENT), client)[0], 401)
+        self.stop()
+        self.start(real=True)
+        self.assertTrue(initial == self.fingerprints())
+        self.cookie(self.call("login", self.login))
+        self.assertEqual(self.call("health", extra={"X-Real-IP": "192.0.2.1, 192.0.2.2"})[0], 403)
+        if not IMAGE:
+            with sqlite3.connect(self.db) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM users WHERE role='owner'").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT count(*) FROM audit_log WHERE event='Создан владелец'").fetchone()[0], 1)
+                self.assertFalse(db.execute("SELECT 1 FROM rate_limits WHERE ip='192.0.2.200'").fetchone())
+                self.assertTrue(db.execute("SELECT 1 FROM rate_limits WHERE ip='192.0.2.1'").fetchone())
+        self.stop()
+        if not IMAGE:
+            self.db.rename(self.db.with_suffix(".saved"))
+            self.expect_start_failure(AEGIS_INIT_OWNER="Teacher", AEGIS_INIT_PASSWORD=PASSWORD)
+            self.assertFalse(self.db.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

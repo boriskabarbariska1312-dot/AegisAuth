@@ -230,6 +230,19 @@ class Server(unittest.TestCase):
         for key in (b"innerHTML", b"localStorage", b"sessionStorage", b"document.cookie"):
             self.assertFalse(key in script)
 
+    def test_owner_reserve(self):
+        self.register("Reader")
+        with sqlite3.connect(self.db) as db:
+            db.execute("DELETE FROM rate_limits")
+            db.executemany("INSERT INTO rate_limits VALUES(?,?,?,?)",
+                           [(int(time.time()), "register", "other", str(i)) for i in range(110)])
+        self.call("login", {"username": "Reader", "password": PASSWORD}, status=429)
+        self.login("owner")
+        with sqlite3.connect(self.db) as db:
+            db.executemany("INSERT INTO rate_limits VALUES(?,?,?,?)",
+                           [(int(time.time()), "login", "other", "Owner") for i in range(9)])
+        self.call("login", {"username": "Owner", "password": PASSWORD}, status=429)
+
     def test_lockout(self):
         self.register("Alice")
         unknown = self.call("login", {"username": "Unknown", "password": PASSWORD}, status=401)[0]
@@ -307,6 +320,11 @@ class Server(unittest.TestCase):
         self.assertEqual(self.call("audit?page=2&sort=at&order=asc", cookie=root)[0]["rows"][0]["at"], 25)
         result = self.call("export/audit", {"format": "json", "filter": "Проверка"}, root)[0]
         self.assertEqual(len(result), 30)
+        mixed = self.call("export/audit", {"format": "json", "q": "пРОвЕрКа"}, root)[0]
+        self.assertEqual(mixed, result)
+        import urllib.parse
+        query = urllib.parse.urlencode({"q": "проверка", "page": "2"})
+        self.assertEqual(len(self.call("audit?" + query, cookie=root)[0]["rows"]), 5)
         self.assertEqual(set(result[0]), {"at", "actor", "target", "event"})
 
     def test_concurrency(self):

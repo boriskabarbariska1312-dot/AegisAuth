@@ -44,9 +44,17 @@ void initializeOwner(ServerStore &store, const QString &username)
     });
     readSecret("Пароль владельца: ", first);
     readSecret("Повторите пароль: ", second);
-    if (first != second || !first.isValidUtf8() || !AuthPolicy::validPassword(QString::fromUtf8(first)))
-        throw std::runtime_error("Нужны одинаковые пароли длиной 15–128 символов.");
-    const auto hash = store.passwords.hash(first);
+    if (first != second)
+        throw std::runtime_error("Пароли не совпадают.");
+    createInitialOwner(store, username, first);
+}
+
+void createInitialOwner(ServerStore &store, const QString &username, const QByteArray &password)
+{
+    if (!AuthPolicy::validUsername(username) || !password.isValidUtf8()
+        || !AuthPolicy::validPassword(QString::fromUtf8(password)))
+        throw std::runtime_error("Проверьте логин и длину пароля владельца (15–128 символов).");
+    const auto hash = store.passwords.hash(password);
     const auto now = QDateTime::currentSecsSinceEpoch();
     ServerTransaction tx(store);
     if (store.run("INSERT INTO users(username,password_hash,role,created) "

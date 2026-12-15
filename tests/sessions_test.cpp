@@ -8,6 +8,26 @@ class SessionsTest : public QObject
 {
     Q_OBJECT
 private slots:
+    void rotation()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QVERIFY(qputenv("XDG_DATA_HOME", temp.path().toUtf8()));
+        QVERIFY(qputenv("XDG_CONFIG_HOME", temp.path().toUtf8()));
+        QCoreApplication::setApplicationName("AegisAuthServer");
+        ServerStore db;
+        ServerTransaction tx(db);
+        const qint64 now = 40 * 86400;
+        db.run("INSERT INTO login_attempts(at,success) VALUES(?,0),(?,1)", {1, now});
+        db.run("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50001) "
+               "INSERT INTO audit_log(at,event) SELECT ?,? FROM n", {now, "Проверка"});
+        Web::rotateLogs(db, now);
+        QCOMPARE(db.scalar("SELECT count(*) FROM login_attempts").toInt(), 1);
+        QCOMPARE(db.scalar("SELECT count(*) FROM audit_log").toInt(), 50000);
+        QCOMPARE(db.scalar("SELECT min(id) FROM audit_log").toInt(), 2);
+        tx.commit();
+    }
+
     void sessions()
     {
         QTemporaryDir temp;

@@ -16,6 +16,7 @@ struct Actor
 
 QByteArray secret();
 QByteArray digest(const QByteArray &value);
+void rotateLogs(ServerStore &store, qint64 now);
 void purge(ServerStore &store, qint64 now);
 QByteArray issue(ServerStore &store, qint64 id, qint64 now);
 std::optional<Actor> authenticate(ServerStore &store, const QByteArray &cookie, qint64 now,

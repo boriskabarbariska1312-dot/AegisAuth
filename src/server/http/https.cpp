@@ -1,7 +1,7 @@
 #include "server/http/https.h"
 
 #include "database/server_store.h"
-#include "server/api/service.h"
+#include "server/http/protocol.h"
 #include "server/sessions/sessions.h"
 
 #include <QDateTime>
@@ -66,23 +66,10 @@ QSslConfiguration configurationFor(const QString &dir, const QString &ip)
     return config;
 }
 
-void send(QHttpServerResponder &responder, int status, const QByteArray &data,
-          const QByteArray &type = "application/json; charset=utf-8",
-          const QByteArray &cookie = {}, const QByteArray &download = {})
+void send(QHttpServerResponder &responder, const Web::Response &response)
 {
-    QHttpHeaders headers;
-    headers.append("Content-Type", type);
-    headers.append("Cache-Control", "no-store");
-    headers.append("X-Content-Type-Options", "nosniff");
-    headers.append("Referrer-Policy", "no-referrer");
-    headers.append("X-Frame-Options", "DENY");
-    headers.append("Content-Security-Policy", "default-src 'self'; base-uri 'none'; "
-                   "object-src 'none'; frame-ancestors 'none'; form-action 'self'");
-    if (!cookie.isEmpty())
-        headers.append("Set-Cookie", "__Host-AA=" + cookie + "; Path=/; Secure; HttpOnly; SameSite=Strict");
-    if (!download.isEmpty())
-        headers.append("Content-Disposition", "attachment; filename=" + download);
-    responder.write(data, headers, static_cast<QHttpServerResponder::StatusCode>(status));
+    responder.write(response.body, Web::responseHeaders(response),
+                    static_cast<QHttpServerResponder::StatusCode>(response.status));
 }
 }
 
@@ -183,97 +170,26 @@ QByteArray sessionCookie(const QHttpHeaders &headers)
     }
     return cookie;
 }
-
-bool resource(const QString &path, QHttpServerResponder &responder)
-{
-    static const QHash<QString, QByteArray> assets = {
-        {"/", "text/html; charset=utf-8"}, {"/css/main.css", "text/css; charset=utf-8"},
-        {"/js/app.js", "text/javascript; charset=utf-8"}, {"/icons/shield.svg", "image/svg+xml"},
-        {"/icons/app.svg", "image/svg+xml"},
-        {"/icons/profile.svg", "image/svg+xml"},
-        {"/icons/lock.svg", "image/svg+xml"},
-        {"/icons/journal.svg", "image/svg+xml"},
-        {"/icons/check.svg", "image/svg+xml"},
-        {"/icons/overview.svg", "image/svg+xml"},
-        {"/icons/users.svg", "image/svg+xml"},
-        {"/icons/history.svg", "image/svg+xml"}
-    };
-    if (!assets.contains(path))
-        return false;
-    QFile file(path.startsWith("/icons/") ? ":" + path : ":/web" + (path == "/" ? "/index.html" : path));
-    if (!file.open(QIODevice::ReadOnly))
-        return false;
-    send(responder, 200, file.readAll(), assets.value(path));
-    return true;
-}
 }
 
 bool Https::handleRequest(const QHttpServerRequest &request, QHttpServerResponder &responder)
 {
-    const auto &headers = request.headers();
-    const bool origin = headers.values("origin") == QList<QByteArray>{"https://" + host_};
-    const auto path = request.url().path();
-    const bool get = request.method() == QHttpServerRequest::Method::Get;
-    const bool post = request.method() == QHttpServerRequest::Method::Post;
-    auto reject = [&](int status, const QString &message) {
-        send(responder, status, Web::error(status, message).body);
-        return true;
-    };
-    if (headers.values("host") != QList<QByteArray>{host_} || (headers.contains("origin") && !origin))
-        return reject(403, "Источник запрещён.");
-    if (request.body().size() > 8192)
-        return reject(413, "Слишком большой запрос.");
-    if (get && !request.body().isEmpty())
-        return reject(400, "Лишнее тело запроса.");
-    if (get && resource(path, responder))
-        return true;
-    if (!path.startsWith("/api/"))
-        return false;
-    static const QStringList reads = {"me", "overview", "health", "history", "users", "audit", "invitations"};
-    static const QStringList writes = {
-        "register", "login", "logout", "password", "users/disable", "users/enable",
-        "users/delete", "users/demote", "invitations/create", "invitations/revoke",
-        "invitations/activate", "export/history", "export/users", "export/audit"
-    };
-    QString action = path.mid(5);
-    if (!reads.contains(action) && !writes.contains(action))
-        return false;
-    if (!(get && reads.contains(action)) && !(post && writes.contains(action)))
-        return reject(405, "Метод не поддерживается.");
-    const bool exporting = action.startsWith("export/");
-    if (exporting)
-        action.remove(0, 7);
-    QJsonObject fields;
-    if (post) {
-        if (!origin || headers.values("x-aegisauth") != QList<QByteArray>{"1"})
-            return reject(403, "Проверьте источник запроса.");
-        if (headers.values("content-type").size() != 1 ||
-            request.value("content-type").split(';').first().trimmed().toLower() != "application/json")
-            return reject(415, "Требуется JSON.");
-        const auto json = QJsonDocument::fromJson(request.body());
-        if (!json.isObject() || request.url().hasQuery())
-            return reject(400, "Некорректный запрос.");
-        fields = json.object();
-        if (action == "logout" && !fields.isEmpty())
-            return reject(400, "Лишние поля.");
-    } else {
-        for (const auto &[key, value] : request.query().queryItems(QUrl::FullyDecoded)) {
-            if (fields.contains(key) || action == "me" || action == "overview" || action == "health")
-                return reject(400, "Лишние параметры.");
-            fields.insert(key, value);
-        }
-    }
-    if (action == "health") {
-        send(responder, 200, R"({"ok":true})");
-        return true;
-    }
-
     const auto ip = request.remoteAddress().toString();
-    if (total_ >= 16 || pending_.value(ip) >= 4)
-        return reject(503, "Сервер занят. Повторите позже.");
+    auto route = Web::route({host_, request.headers(), request.url().path(), request.query(),
+                            request.body(), request.method() == QHttpServerRequest::Method::Get,
+                            request.method() == QHttpServerRequest::Method::Post, ip,
+                            sessionCookie(request.headers())});
+    if (auto result = std::get_if<Web::Response>(&route)) {
+        send(responder, *result);
+        return true;
+    }
+    if (total_ >= 16 || pending_.value(ip) >= 4) {
+        send(responder, Web::error(503, "Сервер занят. Повторите позже."));
+        return true;
+    }
     ++total_;
     ++pending_[ip];
-    Web::Request job{action, fields, sessionCookie(headers), ip, exporting};
+    auto job = std::get<Web::Request>(std::move(route));
     auto reply = std::make_shared<QHttpServerResponder>(std::move(responder));
     QMetaObject::invokeMethod(worker_, [this, job, reply] {
         Web::Response response;
@@ -282,17 +198,12 @@ bool Https::handleRequest(const QHttpServerRequest &request, QHttpServerResponde
         } catch (const std::exception &) {
             response = Web::error(500, "Операция не выполнена. Обратитесь к владельцу.");
         }
-        QMetaObject::invokeMethod(this, [this, response, reply, ip = job.ip, action = job.action] {
+        Web::finish(response, job.action);
+        QMetaObject::invokeMethod(this, [this, response, reply, ip = job.ip] {
             --total_;
             if (!--pending_[ip])
                 pending_.remove(ip);
-            auto cookie = response.token;
-            if (response.status == 200 && (action == "logout" || action == "password"
-                                          || action == "invitations/activate"))
-                cookie = "deleted; Max-Age=0";
-            send(*reply, response.status, response.body,
-                 response.download.endsWith(".csv") ? "text/csv; charset=utf-8" : "application/json; charset=utf-8",
-                 cookie, response.download);
+            send(*reply, response);
         }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
     return true;
@@ -300,5 +211,5 @@ bool Https::handleRequest(const QHttpServerRequest &request, QHttpServerResponde
 
 void Https::missingHandler(const QHttpServerRequest &, QHttpServerResponder &responder)
 {
-    send(responder, 404, R"({"error":"Ресурс не найден"})");
+    send(responder, Web::error(404, "Ресурс не найден."));
 }

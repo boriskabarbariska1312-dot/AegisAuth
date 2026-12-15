@@ -19,8 +19,12 @@ Response denied(ServerStore &db, qint64 now, const Actor &actor)
 bool allowed(ServerStore &db, const Request &r, qint64 now, const QString &account,
              int perIp, int perAccount)
 {
-    // Общий бюджет расходуют только принятые операции. Заголовки прокси не используются.
-    if (db.scalar("SELECT count(*) FROM rate_limits").toInt() >= 120
+    // Общий бюджет расходуют только принятые операции. Идентификатор клиента задаёт транспорт.
+    const int used = db.scalar("SELECT count(*) FROM rate_limits").toInt();
+    // Последние 10 операций оставляем входу владельца, сохраняя блокировку и квоты.
+    if (used >= 120 || (used >= 110 && (r.action != "login"
+        || !db.scalar("SELECT EXISTS(SELECT 1 FROM users WHERE role='owner' AND username=?)",
+                      {account}).toBool()))
         || db.scalar("SELECT count(*) FROM rate_limits WHERE operation=? AND ip=?",
                      {r.action, r.ip}).toInt() >= perIp
         || db.scalar("SELECT count(*) FROM rate_limits WHERE operation=? AND account=?",

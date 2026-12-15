@@ -127,24 +127,8 @@ if(BUILD_TESTING)
     endforeach()
 endif()
 
-option(AEGIS_SERVER "Собирать сервер AegisAuth" ON)
-if(AEGIS_SERVER)
-    find_package(Qt6 6.10 REQUIRED COMPONENTS Network HttpServer)
-    add_library(aegis_server STATIC
-        src/database/server_store.cpp
-        src/server/sessions/sessions.cpp
-        src/server/api/service.cpp
-        src/server/api/report.cpp
-    )
-    target_link_libraries(aegis_server PUBLIC aegis_storage)
-    add_executable(AegisAuthServer
-        src/server/main.cpp
-        src/server/owner.cpp
-        src/server/http/https.cpp
-        src/server/http/https.h
-    )
-    target_link_libraries(AegisAuthServer PRIVATE aegis_server Qt6::Network Qt6::HttpServer)
-    qt_add_resources(AegisAuthServer web PREFIX "/" BASE resources
+function(aegis_web target)
+    qt_add_resources(${target} ${target}_web PREFIX "/" BASE resources
         FILES resources/web/index.html resources/web/css/main.css resources/web/js/app.js
               resources/icons/shield.svg resources/icons/app.svg
               resources/icons/profile.svg
@@ -154,6 +138,31 @@ if(AEGIS_SERVER)
               resources/icons/overview.svg
               resources/icons/users.svg
               resources/icons/history.svg)
+endfunction()
+
+option(AEGIS_SERVER "Собирать сервер AegisAuth" ON)
+option(AEGIS_CLOUD "Собирать отдельный сервер Drogon за доверенным прокси" OFF)
+if(AEGIS_SERVER OR AEGIS_CLOUD)
+    find_package(Qt6 6.10 REQUIRED COMPONENTS Network)
+    add_library(aegis_server STATIC
+        src/database/server_store.cpp
+        src/server/sessions/sessions.cpp
+        src/server/api/service.cpp
+        src/server/api/report.cpp
+    )
+    target_sources(aegis_server PRIVATE src/server/http/protocol.cpp src/server/owner.cpp)
+    target_link_libraries(aegis_server PUBLIC aegis_storage Qt6::Network)
+endif()
+
+if(AEGIS_SERVER)
+    find_package(Qt6 6.10 REQUIRED COMPONENTS HttpServer)
+    add_executable(AegisAuthServer
+        src/server/main.cpp
+        src/server/http/https.cpp
+        src/server/http/https.h
+    )
+    target_link_libraries(AegisAuthServer PRIVATE aegis_server Qt6::Network Qt6::HttpServer)
+    aegis_web(AegisAuthServer)
     if(BUILD_TESTING)
         add_executable(sessions_test tests/sessions_test.cpp)
         set_target_properties(sessions_test PROPERTIES AUTOMOC ON)
@@ -163,5 +172,24 @@ if(AEGIS_SERVER)
         add_test(NAME server.https COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/https_test.py $<TARGET_FILE:AegisAuthServer> -v)
         set_tests_properties(server.https PROPERTIES TIMEOUT 100)
+    endif()
+endif()
+
+if(AEGIS_CLOUD)
+    # В Ubuntu конфигурация DrogonConfig требует также заголовки всех необязательных СУБД.
+    # Для динамической линковки нужны только публичные заголовки HTTP и их зависимости.
+    find_path(DROGON_INCLUDE drogon/HttpAppFramework.h REQUIRED)
+    find_path(JSONCPP_INCLUDE json/json.h PATH_SUFFIXES jsoncpp REQUIRED)
+    find_library(DROGON_LIB drogon REQUIRED)
+    find_library(TRANTOR_LIB trantor REQUIRED)
+    add_executable(AegisAuthCloud src/server/cloud/main.cpp src/server/cloud/proxy.cpp)
+    target_include_directories(AegisAuthCloud SYSTEM PRIVATE ${DROGON_INCLUDE} ${JSONCPP_INCLUDE})
+    target_link_libraries(AegisAuthCloud PRIVATE aegis_server ${DROGON_LIB} ${TRANTOR_LIB})
+    aegis_web(AegisAuthCloud)
+    if(BUILD_TESTING)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME cloud.proxy COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cloud_test.py $<TARGET_FILE:AegisAuthCloud> -v)
+        set_tests_properties(cloud.proxy PROPERTIES TIMEOUT 100)
     endif()
 endif()

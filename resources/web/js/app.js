@@ -1,5 +1,10 @@
 'use strict';
 
+if (location.protocol !== 'https:') {
+  document.body.textContent = 'Откройте проверенный HTTPS-адрес AegisAuth.';
+  throw new Error('Для входа требуется HTTPS.');
+}
+
 const $ = selector => document.querySelector(selector);
 const entry = $('#entry'), workspace = $('#workspace'), page = $('#page'), modal = $('#modal');
 const roles = {user:'Пользователь', admin:'Администратор', owner:'Владелец'};

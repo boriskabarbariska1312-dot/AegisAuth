@@ -60,16 +60,15 @@ Response report(ServerStore &db, const Actor &actor, const Request &r, qint64 no
         sql += " AND " + table.filter + "=?";
         table.bindings << filter;
     }
-    if (!search.isEmpty()) {
-        QStringList terms;
-        for (const auto &column : table.columns) {
-            terms << "instr(lower(" + column + "),lower(?))>0";
-            table.bindings << search;
-        }
-        sql += " AND (" + terms.join(" OR ") + ")";
+    // SQLite lower() не учитывает кириллицу. При поиске отбираем совпадения
+    // по мере чтения, до счётчика страницы, одинаково для экрана и выгрузки.
+    sql += " ORDER BY " + sort + " " + order + ",id DESC";
+    int skip = (page - 1) * 25;
+    if (search.isEmpty()) {
+        sql += " LIMIT ? OFFSET ?";
+        table.bindings << (r.exporting ? 10001 : 26) << skip;
+        skip = 0;
     }
-    sql += " ORDER BY " + sort + " " + order + ",id DESC LIMIT ? OFFSET ?";
-    table.bindings << (r.exporting ? 10001 : 26) << (page - 1) * 25;
     auto query = db.run(sql, table.bindings);
     QJsonArray rows;
     bool more = false;
@@ -78,6 +77,17 @@ Response report(ServerStore &db, const Actor &actor, const Request &r, qint64 no
         csv = Reports::csvLine(table.columns);
     int count = 0;
     while (db.next(query)) {
+        if (!search.isEmpty()) {
+            bool match = false;
+            for (int i = 0; i < table.columns.size() && !match; ++i)
+                match = query.value(i).toString().contains(search, Qt::CaseInsensitive);
+            if (!match)
+                continue;
+            if (skip > 0) {
+                --skip;
+                continue;
+            }
+        }
         if (++count > (r.exporting ? 10000 : 25)) {
             more = true;
             break;

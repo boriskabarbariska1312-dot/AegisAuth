@@ -20,6 +20,7 @@ struct Response {
     QByteArray body;
     QByteArray token;
     QByteArray download;
+    QByteArray type = "application/json; charset=utf-8";
 
     explicit Response(QJsonObject value = {{"ok", true}}, int code = 200)
         : status(code), body(QJsonDocument(value).toJson(QJsonDocument::Compact)) {}

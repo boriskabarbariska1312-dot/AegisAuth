@@ -108,6 +108,7 @@ void ServerStore::requireOwner()
 QSqlQuery ServerStore::run(const QString &sql, const QVariantList &values)
 {
     QSqlQuery query(database_.database_);
+    query.setForwardOnly(true);
     if (!query.prepare(sql))
         throw std::runtime_error("Ошибка подготовки запроса SQLite.");
     for (const auto &value : values)

@@ -25,6 +25,15 @@ QByteArray digest(const QByteArray &value)
     return hash;
 }
 
+void rotateLogs(ServerStore &store, qint64 now)
+{
+    // Плановая очистка, вне пути обработки каждого HTTP-запроса.
+    for (const QString &table : {QStringLiteral("audit_log"), QStringLiteral("login_attempts")}) {
+        store.run("DELETE FROM " + table + " WHERE at<? OR id<=(SELECT id FROM " + table
+                  + " ORDER BY id DESC LIMIT 1 OFFSET ?)", {now - 30 * 86400, 50000});
+    }
+}
+
 void purge(ServerStore &store, qint64 now)
 {
     store.run("DELETE FROM sessions WHERE seen<=? OR created<=? OR seen>?",
