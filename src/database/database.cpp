@@ -37,12 +37,17 @@ void prepareDatabaseFile(const QString &path)
 }
 
 Database::Database(const QString &directory)
+    : Database(directory, "aegis.sqlite3", [](QSqlDatabase &db) { migrateSchema(db); })
+{
+}
+
+Database::Database(const QString &directory, const QString &filename, void (*migrate)(QSqlDatabase &))
 {
     if (!QSqlDatabase::isDriverAvailable(QStringLiteral("QSQLITE"))) {
         throw std::runtime_error("Не найден драйвер SQLite для Qt 6.");
     }
     ensurePrivateDirectory(directory);
-    const QString path = QDir(directory).filePath(QStringLiteral("aegis.sqlite3"));
+    const QString path = QDir(directory).filePath(filename);
     prepareDatabaseFile(path);
 
     database_ = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QUuid::createUuid().toString());
@@ -52,7 +57,7 @@ Database::Database(const QString &directory)
             throw std::runtime_error("Не удалось открыть базу данных SQLite.");
         }
 
-        migrateSchema(database_);
+        migrate(database_);
     } catch (...) {
         close();
         throw;

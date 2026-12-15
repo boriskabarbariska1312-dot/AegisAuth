@@ -126,3 +126,42 @@ if(BUILD_TESTING)
         set_tests_properties(auth.${scenario} PROPERTIES TIMEOUT 30)
     endforeach()
 endif()
+
+option(AEGIS_SERVER "Собирать сервер AegisAuth" ON)
+if(AEGIS_SERVER)
+    find_package(Qt6 6.10 REQUIRED COMPONENTS Network HttpServer)
+    add_library(aegis_server STATIC
+        src/database/server_store.cpp
+        src/server/sessions/sessions.cpp
+        src/server/api/service.cpp
+        src/server/api/report.cpp
+    )
+    target_link_libraries(aegis_server PUBLIC aegis_storage)
+    add_executable(AegisAuthServer
+        src/server/main.cpp
+        src/server/owner.cpp
+        src/server/http/https.cpp
+        src/server/http/https.h
+    )
+    target_link_libraries(AegisAuthServer PRIVATE aegis_server Qt6::Network Qt6::HttpServer)
+    qt_add_resources(AegisAuthServer web PREFIX "/" BASE resources
+        FILES resources/web/index.html resources/web/css/main.css resources/web/js/app.js
+              resources/icons/shield.svg resources/icons/app.svg
+              resources/icons/profile.svg
+              resources/icons/lock.svg
+              resources/icons/journal.svg
+              resources/icons/check.svg
+              resources/icons/overview.svg
+              resources/icons/users.svg
+              resources/icons/history.svg)
+    if(BUILD_TESTING)
+        add_executable(sessions_test tests/sessions_test.cpp)
+        set_target_properties(sessions_test PROPERTIES AUTOMOC ON)
+        target_link_libraries(sessions_test PRIVATE aegis_server Qt6::Test)
+        add_test(NAME server.sessions COMMAND sessions_test)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME server.https COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/https_test.py $<TARGET_FILE:AegisAuthServer> -v)
+        set_tests_properties(server.https PROPERTIES TIMEOUT 100)
+    endif()
+endif()

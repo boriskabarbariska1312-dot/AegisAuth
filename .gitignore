@@ -42,3 +42,11 @@ logs/
 # Temporary files
 *.tmp
 __pycache__/
+
+# Локальная инфраструктура HTTPS
+*.crt
+*.csr
+*.srl
+*.p12
+*.pfx
+*.der

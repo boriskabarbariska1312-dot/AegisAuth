@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AegisAuth</title>
+  <link rel="icon" href="/icons/app.svg">
+  <link rel="stylesheet" href="/css/main.css">
+  <script src="/js/app.js" defer></script>
+</head>
+<body>
+  <main id="entry" hidden>
+    <section class="intro">
+      <div class="brand"><b>AA</b>AegisAuth</div>
+      <img src="/icons/shield.svg" alt="">
+      <div><h2>Управление доступом</h2><p>Учётные записи и история входов в локальной сети.</p></div>
+    </section>
+    <section class="auth">
+      <small>Учётная запись</small>
+      <h1 id="welcome">Вход в систему</h1>
+      <form id="credentials" method="post"></form>
+      <button id="switch" class="link" type="button">Создать учётную запись</button>
+    </section>
+  </main>
+  <div id="workspace" hidden>
+    <aside>
+      <div class="brand"><b>AA</b>AegisAuth</div>
+      <nav></nav>
+      <select id="sections" aria-label="Раздел"></select>
+      <footer><strong id="name"></strong><div id="role"></div>
+        <button id="logout" type="button">Выйти</button>
+      </footer>
+    </aside>
+    <main id="content">
+      <header><h1 id="title"></h1><button id="refresh" type="button">Обновить</button></header>
+      <section id="page"></section>
+    </main>
+  </div>
+  <dialog id="modal"></dialog>
+  <div id="notice" role="status" hidden></div>
+  <div id="loading" role="progressbar" aria-label="Загрузка" hidden></div>
+  <noscript>Для работы AegisAuth включите JavaScript.</noscript>
+</body>
+</html>

@@ -13,6 +13,9 @@ public:
 
 private:
     friend class AuthTransaction;
+    friend class ServerStore;
+    friend class ServerTransaction;
+    Database(const QString &directory, const QString &filename, void (*migrate)(QSqlDatabase &));
     void close();
 
     QSqlDatabase database_;

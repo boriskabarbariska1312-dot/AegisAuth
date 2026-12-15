@@ -35,6 +35,7 @@ struct ReportPage
 };
 
 namespace Reports {
+QByteArray csvLine(const QStringList &row);
 QStringList columns(ReportKind kind);
 const QMap<QString, QString> &eventNames();
 QString dateTime(qint64 seconds);

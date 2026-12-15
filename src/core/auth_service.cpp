@@ -4,7 +4,6 @@
 #include "security/auth_policy.h"
 
 #include <QDateTime>
-#include <QScopeGuard>
 
 #include <algorithm>
 #include <utility>
@@ -18,26 +17,6 @@ void validateRegistration(const QString &username, const QString &password)
     if (!AuthPolicy::validPassword(password)) {
         throw AuthError("Длина пароля должна быть от 15 до 128 символов.");
     }
-}
-
-QString hashPassword(const PasswordHasher &hasher, const QString &password)
-{
-    auto bytes = password.toUtf8();
-    const auto wipe = qScopeGuard([&] { sodium_memzero(bytes.data(), bytes.size()); });
-    return hasher.hash(bytes);
-}
-
-bool checkPassword(const PasswordHasher &hasher, const QString &password, const Account *account)
-{
-    const bool valid = AuthPolicy::validPassword(password);
-    auto bytes = valid ? password.toUtf8() : QByteArray(16, '\0');
-    const auto wipe = qScopeGuard([&] { sodium_memzero(bytes.data(), bytes.size()); });
-    if (!account || !valid) {
-        // Для отказа без проверки реального хеша сохраняем стоимость HMAC и Argon2id.
-        (void)hasher.hash(bytes);
-        return false;
-    }
-    return hasher.verify(bytes, account->hash);
 }
 
 void rejectLogin(AuthTransaction &tx, const Account *account, const QString &reason, qint64 now)
@@ -66,7 +45,7 @@ void AuthService::setupAdmin(const QString &username, const QString &password)
         throw AuthError("Первоначальная настройка уже выполнена.");
     }
     const auto now = clock_();
-    const auto account = tx.insertFirstAdmin(username, hashPassword(storage_.passwords, password), now);
+    const auto account = tx.insertFirstAdmin(username, AuthPolicy::hashPassword(storage_.passwords, password), now);
     tx.audit(nullptr, &account, "admin_created", "Создан первый администратор", now);
     tx.commit();
 }
@@ -79,7 +58,7 @@ void AuthService::registerUser(const QString &username, const QString &password)
         throw AuthError("Сначала создайте администратора.");
     }
     const auto now = clock_();
-    const auto account = tx.insertUser(username, hashPassword(storage_.passwords, password), now);
+    const auto account = tx.insertUser(username, AuthPolicy::hashPassword(storage_.passwords, password), now);
     tx.audit(nullptr, &account, "user_registered", "Зарегистрирован пользователь", now);
     tx.commit();
 }
@@ -99,7 +78,8 @@ bool AuthService::login(const QString &username, const QString &password)
     const auto account = AuthPolicy::validUsername(username) ? tx.find(username) : std::nullopt;
     const Account *user = account ? &*account : nullptr;
     const bool eligible = user && !user->profile.disabled && !user->profile.lockedUntil;
-    const bool verified = checkPassword(storage_.passwords, password, eligible ? user : nullptr);
+    const bool verified = AuthPolicy::checkPassword(storage_.passwords, password,
+                                                     eligible ? user->hash : QString());
     if (eligible && verified) {
         tx.recordSuccess(user->id, now);
         tx.logAttempt(user, user->profile.username, true, "success", now);
@@ -176,12 +156,12 @@ void AuthService::changePassword(const QString &oldPassword, const QString &newP
     if (!AuthPolicy::validPassword(newPassword)) {
         throw AuthError("Длина пароля должна быть от 15 до 128 символов.");
     }
-    if (!checkPassword(storage_.passwords, oldPassword, &actor)) {
+    if (!AuthPolicy::checkPassword(storage_.passwords, oldPassword, actor.hash)) {
         tx.audit(&actor, &actor, "access_denied", "Неверный текущий пароль", now);
         tx.commit();
         throw AuthError("Неверный текущий пароль.");
     }
-    const auto updated = tx.updatePassword(actor.id, hashPassword(storage_.passwords, newPassword));
+    const auto updated = tx.updatePassword(actor.id, AuthPolicy::hashPassword(storage_.passwords, newPassword));
     tx.audit(&actor, &actor, "password_changed", "Пароль изменён", now);
     tx.commit();
     session_ = Session{updated.id, updated.stamp};

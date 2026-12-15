@@ -7,8 +7,7 @@
 #include <QJsonObject>
 #include <QSaveFile>
 
-namespace {
-QByteArray csvLine(const QStringList &row)
+QByteArray Reports::csvLine(const QStringList &row)
 {
     QByteArray line;
     for (auto field : row) {
@@ -32,6 +31,7 @@ QByteArray csvLine(const QStringList &row)
     return line + "\r\n";
 }
 
+namespace {
 void writeBytes(QSaveFile &file, const QByteArray &data)
 {
     if (file.write(data) != data.size()) {
@@ -88,11 +88,11 @@ void AuthService::exportReport(const ReportQuery &filter, ReportFormat format, c
         || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
         throw AuthError("Не удалось открыть файл для записи. Проверьте путь и права доступа.");
     }
-    writeBytes(file, csv ? csvLine(headers) : QByteArray("[\n"));
+    writeBytes(file, csv ? Reports::csvLine(headers) : QByteArray("[\n"));
     bool first = true;
     tx.visitReport(filter, actor.id, 0, 0, [&](const QStringList &row) {
         if (csv) {
-            writeBytes(file, csvLine(row));
+            writeBytes(file, Reports::csvLine(row));
             return;
         }
         QJsonObject object;
