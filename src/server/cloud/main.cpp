@@ -17,6 +17,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <chrono>
 #include <csignal>
 #include <sys/stat.h>
 #include <thread>
@@ -72,26 +73,52 @@ drogon::HttpResponsePtr encode(const Web::Response &response)
     return out;
 }
 
+// В журнал попадают только фиксированные метки. Не пишем путь, адрес,
+// заголовки, логин, состояние учётной записи и текст исключения.
+void logRejection(const char *operation, int status, const char *reason)
+{
+    using Clock = std::chrono::steady_clock;
+    static QMutex mutex;
+    static QHash<QByteArray, int> counts;
+    static auto start = Clock::now();
+    QMutexLocker guard(&mutex);
+    if (Clock::now() - start >= std::chrono::minutes(1)) {
+        counts.clear();
+        start = Clock::now();
+    }
+    auto &count = counts[reason];
+    if (count >= 10)
+        return;
+    ++count;
+    qWarning("request-rejected operation=%s status=%d reason=%s", operation, status, reason);
+}
+
 // Drogon принимает запросы в своём цикле событий. Соединение SQL принадлежит
 // основному потоку Qt. Ограничение очереди проверяется до передачи задания.
 class Gateway final
 {
 public:
     Gateway(ServerStore &store, const ProxyPolicy &policy) : store_(store), policy_(policy)
-    {
-        owner_ = store.scalar("SELECT username FROM users WHERE role='owner'").toString();
-    }
+    {}
 
     void handle(const drogon::HttpRequestPtr &req, drogon::AdviceCallback callback)
     {
-        auto reject = [&](int status) {
-            callback(encode(Web::error(status, "Запрос отклонён.")));
+        const char *operation = req->path() == "/api/register" ? "register"
+                              : req->path() == "/api/login" ? "login" : "other";
+        auto reject = [&](int status, const char *reason) {
+            logRejection(operation, status, reason);
+            if (status == 503)
+                return callback(encode(Web::error(status, "Сервер занят. Повторите попытку позже.", "busy")));
+            if (status == 413 || status == 415)
+                return callback(encode(Web::error(status, "Проверьте размер и формат запроса.", "format")));
+            callback(encode(Web::error(status, "Не удалось проверить подключение. Откройте исходный HTTPS-адрес.",
+                                       "connection")));
         };
         if (!policy_.trusts(QHostAddress(QString::fromStdString(req->peerAddr().toIp()))))
-            return reject(403);
+            return reject(403, "proxy_peer");
         const auto &host = policy_.host;
         if (req->getHeader("host") != host.toStdString())
-            return reject(403);
+            return reject(403, "host");
         const auto &scheme = req->getHeader("x-forwarded-proto");
         if (scheme == "http" && req->method() == drogon::Get && req->path() == "/"
             && req->query().empty() && !req->bodyLength()) {
@@ -101,11 +128,11 @@ public:
             return callback(redirect);
         }
         if (scheme != "https")
-            return reject(403);
+            return reject(403, "scheme");
         if (req->path().size() > 256 || req->query().size() > 2048 || req->bodyLength() > 8192)
-            return reject(413);
+            return reject(413, "size");
         if (!req->getHeader("content-encoding").empty())
-            return reject(415);
+            return reject(415, "encoding");
 
         QHttpHeaders headers;
         for (const auto *key : {"host", "origin", "content-type", "x-aegisauth"}) {
@@ -117,7 +144,7 @@ public:
             const auto ip = QString::fromStdString(req->getHeader("x-real-ip"));
             const QHostAddress addr(ip);
             if (addr.isNull() || ip.contains('%') || ip.contains(','))
-                return reject(403);
+                return reject(403, "real_ip");
             client = addr.toString();
         } else {
             client = policy_.clientId(QByteArray::fromStdString(req->getCookie("__Host-AAClient")));
@@ -128,6 +155,8 @@ public:
             req->method() == drogon::Post, client,
             QByteArray::fromStdString(req->getCookie("__Host-AA"))});
         if (auto result = std::get_if<Web::Response>(&route)) {
+            if (result->status >= 400)
+                logRejection(operation, result->status, result->code ? result->code : "protocol");
             auto response = encode(*result);
             if (client.isEmpty() && req->path() == "/" && result->status == 200) {
                 response->addHeader("Set-Cookie", "__Host-AAClient=" + policy_.newClient().toStdString()
@@ -135,34 +164,34 @@ public:
             }
             return callback(response);
         }
-        if (client.isEmpty())
-            return callback(encode(Web::error(403, "Обновите страницу для повторного подключения.")));
+        if (client.isEmpty()) {
+            logRejection(operation, 403, req->getCookie("__Host-AAClient").empty()
+                                             ? "client_missing" : "client_invalid");
+            return callback(encode(Web::error(403, "Разрешите cookie для сайта и обновите страницу.",
+                                              "browser")));
+        }
         auto job = std::get<Web::Request>(std::move(route));
-        const bool ownerLogin = job.action == "login"
-            && owner_.compare(job.fields["username"].toString(), Qt::CaseInsensitive) == 0;
-        if (!reserve(client, ownerLogin))
-            return reject(503);
-        QMetaObject::invokeMethod(QCoreApplication::instance(), [this, job, callback] {
-            Web::Response result;
-            try {
-                result = Web::execute(store_, job, QDateTime::currentSecsSinceEpoch());
-            } catch (const std::exception &) {
-                result = Web::error(500, "Операция не выполнена.");
-            }
-            Web::finish(result, job.action);
-            callback(encode(result));
-            QMutexLocker guard(&mutex_);
-            --total_;
-            if (!--pending_[job.ip])
-                pending_.remove(job.ip);
+        // Резерв очереди зависит только от операции. Имя ещё не подтверждено.
+        if (!reserve(client, job.action == "login"))
+            return reject(503, "queue");
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [this, job, callback, operation] {
+            Web::process(store_, job, [this, callback, operation, client = job.ip](Web::Response result) {
+                if (result.status >= 400 && (result.status != 401 || QByteArrayView(operation) == "login"))
+                    logRejection(operation, result.status, result.code ? result.code : "application");
+                callback(encode(result));
+                QMutexLocker guard(&mutex_);
+                --total_;
+                if (!--pending_[client])
+                    pending_.remove(client);
+            });
         }, Qt::QueuedConnection);
     }
 
 private:
-    bool reserve(const QString &client, bool ownerLogin)
+    bool reserve(const QString &client, bool login)
     {
         QMutexLocker guard(&mutex_);
-        if (total_ >= (ownerLogin ? 16 : 14) || pending_.value(client) >= 4)
+        if (total_ >= (login ? 16 : 14) || pending_.value(client) >= 4)
             return false;
         ++pending_[client];
         ++total_;
@@ -170,7 +199,6 @@ private:
     }
     ServerStore &store_;
     const ProxyPolicy &policy_;
-    QString owner_;
     QMutex mutex_;
     QHash<QString, int> pending_;
     int total_ = 0;

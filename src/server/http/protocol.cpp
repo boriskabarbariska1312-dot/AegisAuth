@@ -1,6 +1,9 @@
 #include "server/http/protocol.h"
 
+#include <QDateTime>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QTimer>
 #include <optional>
 
 namespace Web {
@@ -17,6 +20,8 @@ QHttpHeaders responseHeaders(const Response &response)
     headers.append("X-Frame-Options", "DENY");
     headers.append("Content-Security-Policy", "default-src 'self'; base-uri 'none'; "
                    "object-src 'none'; frame-ancestors 'none'; form-action 'self'");
+    if (response.status == 429)
+        headers.append("Retry-After", "60");
     if (!cookie.isEmpty())
         headers.append("Set-Cookie", "__Host-AA=" + cookie + "; Path=/; Secure; HttpOnly; SameSite=Strict");
     if (!download.isEmpty())
@@ -24,13 +29,32 @@ QHttpHeaders responseHeaders(const Response &response)
     return headers;
 }
 
-void finish(Response &response, const QString &action)
+void process(ServerStore &store, const Request &request, std::function<void(Response)> reply)
 {
+    const auto &action = request.action;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    Response response;
+    try {
+        response = execute(store, request, QDateTime::currentSecsSinceEpoch());
+    } catch (const std::exception &) {
+        response = error(500, "Внутренняя ошибка сервера. Повторите попытку позже.", "internal");
+    }
     if (response.status == 200 && (action == "logout" || action == "password"
                                     || action == "invitations/activate"))
         response.token = "deleted; Max-Age=0";
     if (response.download.endsWith(".csv"))
         response.type = "text/csv; charset=utf-8";
+
+    // Общий минимум сглаживает разницу между отказами и между вставкой и
+    // дубликатом. Транзакция уже завершена, поток не блокируется.
+    const auto remaining = 200 - elapsed.elapsed();
+    if ((action == "login" || action == "register") && remaining > 0) {
+        QTimer::singleShot(std::chrono::milliseconds(remaining), Qt::PreciseTimer,
+                           [reply = std::move(reply), response] { reply(response); });
+        return;
+    }
+    reply(response);
 }
 
 namespace {
@@ -68,7 +92,7 @@ Route route(const HttpInput &input)
     const bool post = input.post;
     const bool origin = headers.values("origin") == QList<QByteArray>{"https://" + input.host};
     if (headers.values("host") != QList<QByteArray>{input.host} || (headers.contains("origin") && !origin))
-        return error(403, "Источник запрещён.");
+        return error(403, "Откройте страницу по исходному HTTPS-адресу и повторите попытку.", "origin");
     if (input.body.size() > 8192)
         return error(413, "Слишком большой запрос.");
     if (get && !input.body.isEmpty())
@@ -95,8 +119,10 @@ Route route(const HttpInput &input)
         action.remove(0, 7);
     QJsonObject fields;
     if (post) {
-        if (!origin || headers.values("x-aegisauth") != QList<QByteArray>{"1"})
-            return error(403, "Проверьте источник запроса.");
+        if (!origin)
+            return error(403, "Откройте страницу по исходному HTTPS-адресу и повторите попытку.", "origin");
+        if (headers.values("x-aegisauth") != QList<QByteArray>{"1"})
+            return error(403, "Не удалось проверить запрос. Обновите страницу.", "csrf");
         if (headers.values("content-type").size() != 1 ||
             headers.value("content-type").toByteArray().split(';').first().trimmed().toLower() != "application/json")
             return error(415, "Требуется JSON.");

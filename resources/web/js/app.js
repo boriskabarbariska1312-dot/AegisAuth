@@ -61,58 +61,158 @@ async function run(fn) {
   } catch (error) {
     if (modal.open) modal.close();
     if (error.status === 401 && user) showEntry();
-    notice(error.detail || 'Не удалось связаться с сервером. Проверьте подключение.', true);
+    notice(error.detail || 'Не удалось выполнить операцию. Обновите страницу.', true);
   } finally {
     controls.forEach(b => { b.disabled = false; });
     $('#loading').hidden = true;
     busy = false;
   }
 }
+function httpError(path, status, payload) {
+  const code = payload?.code;
+  if (status === 429) return 'Слишком много попыток. Подождите минуту и попробуйте снова.';
+  if (status === 503) return 'Сервер занят. Попробуйте ещё раз чуть позже.';
+  if (status >= 500) return 'Ошибка сервера. Повторите попытку позже.';
+  if (status === 401) return path === 'login'
+    ? 'Проверьте логин и пароль. После пяти ошибок вход временно ограничен. Повторите попытку через минуту.'
+    : 'Сессия завершена. Войдите снова.';
+  if (status === 403) {
+    if (code === 'permission') return 'Недостаточно полномочий для этого действия.';
+    if (code === 'confirmation') return 'Проверьте текущий пароль.';
+    if (code === 'browser') return 'Не удалось подтвердить браузер. Разрешите cookie для сайта и обновите страницу.';
+    return 'Не удалось проверить запрос. Откройте исходную HTTPS-ссылку в браузере и обновите страницу.';
+  }
+  if (status === 413) return 'Слишком большой запрос. Проверьте длину введённых данных.';
+  if (status === 415) return 'Сервер не поддерживает формат запроса. Обновите страницу.';
+  if (typeof payload?.error === 'string') return payload.error;
+  return status === 400 ? 'Проверьте формат введённых данных.' : 'Не удалось выполнить запрос. Обновите страницу.';
+}
 async function api(path, data) {
   const request = data ? {method:'POST', headers:{'Content-Type':'application/json','X-AegisAuth':'1'},
                           body:JSON.stringify(data)} : {};
-  const response = await fetch('/api/' + path, {...request, mode:'same-origin', redirect:'error'});
-  if (!response.ok) throw {status:response.status, detail:(await response.json()).error};
-  return path.startsWith('export/') ? response.blob() : response.json();
+  let response;
+  try {
+    response = await fetch('/api/' + path, {...request, mode:'same-origin', credentials:'same-origin',
+                                           referrerPolicy:'same-origin', redirect:'error'});
+  } catch {
+    throw {detail:'Сервер недоступен. Проверьте подключение к интернету и адрес сайта.'};
+  }
+  if (!response.ok) {
+    // Прокси также может вернуть HTML или пустой ответ. Сохраняем статус HTTP.
+    const payload = await response.json().catch(() => null);
+    throw {status:response.status, detail:httpError(path,response.status,payload)};
+  }
+  if (path.startsWith('export/')) return response.blob();
+  try {
+    const payload = await response.json();
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+        (['login','register'].includes(path) && payload.ok !== true)) throw new Error();
+    return payload;
+  } catch {
+    throw {detail:'Сервер вернул неожиданный ответ. Обновите страницу и повторите попытку.'};
+  }
 }
 function field(form, name, title, type = 'password', autocomplete = 'off') {
+  const block = element('div',undefined,'field');
   const label = element('label',title);
   const input = element('input');
-  Object.assign(input,{name,type,autocomplete,required:true});
-  if (name === 'username') {
-    input.maxLength = 32;
-    input.pattern = '[A-Za-z0-9_.\\-]{3,32}';
-    input.autocapitalize = 'none';
-    input.spellcheck = false;
+  input.id = (form.id === 'credentials' ? 'field-' : 'account-') + name;
+  label.htmlFor = input.id;
+  Object.assign(input,{name,type,autocomplete,required:true,autocapitalize:'none',spellcheck:false});
+  input.setAttribute('autocorrect','off');
+  const help = element('div',undefined,'hint');
+  const rule = element('span');
+  const count = element('span',undefined,'count');
+  const error = element('span',undefined,'field-error');
+  help.id = input.id + '-help';
+  error.id = input.id + '-error';
+  error.setAttribute('aria-live','polite');
+  input.setAttribute('aria-describedby',help.id + ' ' + error.id);
+  if (name === 'username') rule.textContent = '3–32 символа. Латинские буквы, цифры, точка, дефис и подчёркивание.';
+  else if (name === 'key') rule.textContent = '64 символа. Цифры и буквы от a до f.';
+  else if (name === 'repeat') rule.textContent = 'Введите тот же пароль ещё раз.';
+  else rule.textContent = '15–128 символов. Пробелы учитываются.';
+  help.append(rule);
+  if (type === 'password' && name !== 'key') help.append(count);
+  block.append(label,input,help,error);
+  form.append(block);
+
+  function validate(show) {
+    const value = input.value;
+    // Итератор строки считает кодовые точки, в том числе символы за пределами BMP.
+    let length = 0;
+    for (const _ of value) ++length;
+    count.textContent = length + ' / 128';
+    let message = '';
+    if (!value) message = name === 'username' ? 'Введите логин.' : name === 'key' ? 'Введите ключ.' :
+                          name === 'repeat' ? 'Повторите пароль.' : 'Введите пароль.';
+    else if (name === 'username') {
+      if (/[^A-Za-z0-9_.-]/.test(value)) message = 'Уберите пробелы, кириллицу и другие недопустимые символы.';
+      else if (length < 3 || length > 32) message = 'Длина логина должна быть от 3 до 32 символов.';
+    } else if (name === 'key') {
+      if (!/^[0-9a-f]{64}$/.test(value)) message = 'Проверьте ключ и скопируйте его целиком.';
+    } else if (length < 15 || length > 128 || /[\uD800-\uDFFF]/u.test(value)) {
+      message = 'Длина пароля должна быть от 15 до 128 символов.';
+    } else if (name === 'repeat') {
+      const original = form.elements.namedItem('newPassword') || form.elements.namedItem('password');
+      if (value !== original.value) message = 'Пароли не совпадают.';
+    }
+    const invalid = show && !!message;
+    error.textContent = invalid ? message : '';
+    input.setAttribute('aria-invalid',String(invalid));
+    block.classList.toggle('valid',show && !message);
+    if (name === 'repeat') rule.textContent = show && !message ? 'Пароли совпадают.' : 'Введите тот же пароль ещё раз.';
+    return !message;
   }
-  label.append(input);
-  form.append(label);
+  input.validateField = validate;
+  input.oninput = () => {
+    validate(true);
+    const repeat = form.elements.namedItem('repeat');
+    if (repeat?.value && repeat !== input) repeat.validateField(true);
+  };
+  validate(false);
   return input;
 }
 function submit(form, text, callback) {
   form.method = 'post';
-  const passwords = [...form.querySelectorAll('input[type="password"]')];
+  form.noValidate = true;
+  const fields = [...form.querySelectorAll('input')];
+  const passwords = fields.filter(p => p.type === 'password');
+  const check = element('input');
   if (passwords.length) {
     const label = element('label',undefined,'check');
-    const check = element('input');
     check.type = 'checkbox';
     check.onchange = () => passwords.forEach(p => { p.type = check.checked ? 'text' : 'password'; });
     label.append(check, passwords[0].name === 'key' ? 'Показать ключ' : 'Показать пароль');
     form.append(label);
   }
-  form.append(element('button',text,'primary'));
+  const error = element('p',undefined,'form-error');
+  error.setAttribute('role','alert');
+  error.hidden = true;
+  form.append(error,element('button',text,'primary'));
+  form.oninput = () => { error.hidden = true; };
   form.onsubmit = event => {
     event.preventDefault();
+    if (busy) return;
+    error.hidden = true;
+    const invalid = fields.filter(input => !input.validateField(true));
+    if (invalid.length) {
+      invalid[0].focus();
+      return;
+    }
     run(async () => {
       const data = Object.fromEntries(new FormData(form));
-      passwords.forEach(p => { p.value = ''; p.type = 'password'; });
-      const check = form.querySelector('[type=checkbox]');
-      if (check) check.checked = false;
-      if ('repeat' in data) {
-        if (data.repeat !== (data.newPassword || data.password)) throw {detail:'Пароли не совпадают.'};
-        delete data.repeat;
+      delete data.repeat;
+      passwords.forEach(p => { p.value = ''; p.type = 'password'; p.validateField(false); });
+      check.checked = false;
+      try {
+        await callback(data);
+      } catch (failure) {
+        if (!form.isConnected || form.closest('[hidden]') || (failure.status === 401 && user)) throw failure;
+        error.textContent = failure.detail || 'Произошла ошибка. Обновите страницу.';
+        error.hidden = false;
+        error.scrollIntoView({block:'nearest'});
       }
-      await callback(data);
     });
   };
 }
@@ -126,17 +226,18 @@ function showEntry(register = false) {
   $('#name').textContent = $('#role').textContent = '';
   const form = $('#credentials');
   form.replaceChildren();
+  $('#notice').hidden = true;
   $('#welcome').textContent = register ? 'Регистрация' : 'Вход в систему';
   const login = field(form,'username','Логин','text','username');
   field(form,'password','Пароль','password',register ? 'new-password' : 'current-password');
   if (register) {
     field(form,'repeat','Повторите пароль','password','new-password');
-    form.append(element('p','Логин — 3–32 символа (латиница, цифры, _ . -). Пароль — 15–128 символов.'));
   }
   submit(form,register ? 'Зарегистрироваться' : 'Войти',async data => {
     await api(register ? 'register' : 'login',data);
     if (register) {
       showEntry();
+      $('#credentials [name=username]').value = data.username;
       notice('Если логин был свободен, запись создана. Попробуйте войти.');
     } else await openAccount();
   });
@@ -221,7 +322,7 @@ async function openPage(name) {
       form.append(element('p','Приглашение действует 15 минут и только для вашей учётной записи.'));
     } else {
       field(form,'password','Текущий пароль','password','current-password');
-      field(form,'newPassword','Новый пароль (15–128 символов)','password','new-password');
+      field(form,'newPassword','Новый пароль','password','new-password');
       field(form,'repeat','Повторите новый пароль','password','new-password');
     }
     form.append(element('p','Все ваши сессии завершатся. Потребуется повторный вход.'));

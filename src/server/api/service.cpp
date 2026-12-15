@@ -13,11 +13,17 @@ Response invalid()
 Response denied(ServerStore &db, qint64 now, const Actor &actor)
 {
     db.audit(now, "Отказ в доступе", actor.username);
-    return error(403, "Недостаточно полномочий.");
+    return error(403, "Недостаточно полномочий.", "permission");
+}
+
+Response wrongConfirmation(ServerStore &db, qint64 now, const Actor &actor)
+{
+    db.audit(now, "Отказ в доступе", actor.username);
+    return error(403, "Проверьте текущий пароль.", "confirmation");
 }
 
 bool allowed(ServerStore &db, const Request &r, qint64 now, const QString &account,
-             int perIp, int perAccount)
+             int perIp, int perAccount, bool *reserved = nullptr)
 {
     // Общий бюджет расходуют только принятые операции. Идентификатор клиента задаёт транспорт.
     const int used = db.scalar("SELECT count(*) FROM rate_limits").toInt();
@@ -30,6 +36,8 @@ bool allowed(ServerStore &db, const Request &r, qint64 now, const QString &accou
         || db.scalar("SELECT count(*) FROM rate_limits WHERE operation=? AND account=?",
                      {r.action, account}).toInt() >= perAccount)
         return false;
+    if (reserved)
+        *reserved = used >= 110;
     db.run("INSERT INTO rate_limits(at,operation,ip,account) VALUES(?,?,?,?)",
            {now, r.action, r.ip, account});
     return true;
@@ -37,18 +45,20 @@ bool allowed(ServerStore &db, const Request &r, qint64 now, const QString &accou
 
 Response limited()
 {
-    return error(429, "Слишком много запросов. Повторите через минуту.");
+    return error(429, "Слишком много запросов. Подождите минуту и повторите попытку.", "rate_limit");
 }
 
 Response credentials(ServerStore &db, const Request &r, qint64 now)
 {
     const auto name = r.fields["username"].toString();
     const auto password = r.fields["password"].toString();
-    if (r.fields.size() != 2 || !AuthPolicy::validUsername(name) || !r.fields["password"].isString())
+    if (r.fields.size() != 2 || !r.fields["username"].isString() || !r.fields["password"].isString())
         return invalid();
+    if (!AuthPolicy::validUsername(name))
+        return error(400, "Логин должен содержать от 3 до 32 латинских букв, цифр, точек, дефисов или подчёркиваний.", "username");
+    if (!AuthPolicy::validPassword(password))
+        return error(400, "Пароль должен содержать от 15 до 128 символов.", "password");
     if (r.action == "register") {
-        if (!AuthPolicy::validPassword(password))
-            return error(400, "Пароль должен содержать 15–128 символов.");
         if (!allowed(db, r, now, name, 12, 4))
             return limited();
         const auto hash = AuthPolicy::hashPassword(db.passwords, password);
@@ -58,7 +68,8 @@ Response credentials(ServerStore &db, const Request &r, qint64 now)
         return Response({{"ok", true}}, 202);
     }
 
-    if (!allowed(db, r, now, name, 30, 15))
+    bool reserved = false;
+    if (!allowed(db, r, now, name, 30, 15, &reserved))
         return limited();
     auto q = db.run("SELECT id,username,password_hash,disabled,locked_until,failures "
                     "FROM users WHERE username=?", {name});
@@ -81,7 +92,11 @@ Response credentials(ServerStore &db, const Request &r, qint64 now)
                 db.audit(now, "Временная блокировка", {}, target);
         }
         db.audit(now, "Отказ во входе", {}, target);
-        return error(401, "Вход не выполнен. Проверьте данные или повторите позже.");
+        // В резерве отказ не должен выдавать логин владельца по отличию 401 от 429.
+        if (reserved)
+            return limited();
+        return error(401, "Проверьте логин и пароль. После пяти ошибок вход временно ограничен. "
+                          "Повторите попытку через минуту.", "credentials");
     }
     db.run("UPDATE users SET failures=0,locked_until=0 WHERE id=?", {id});
     db.run("DELETE FROM sessions WHERE digest=?", {digest(r.cookie)});
@@ -139,7 +154,7 @@ Response manage(ServerStore &db, const Actor &actor, const Request &r, qint64 no
             return limited();
         const auto hash = db.scalar("SELECT password_hash FROM users WHERE id=?", {actor.id});
         if (!AuthPolicy::checkPassword(db.passwords, r.fields["password"].toString(), hash.toString()))
-            return denied(db, now, actor);
+            return wrongConfirmation(db, now, actor);
         const auto key = secret();
         if (!db.run("INSERT INTO admin_invitations(digest,user_id,created,expires,state) "
                     "VALUES(?,?,?,?,'pending') ON CONFLICT DO NOTHING",
@@ -180,7 +195,7 @@ Response dispatch(ServerStore &db, const Request &r, qint64 now)
     // Фоновое обновление статистики не продлевает время жизни сессии.
     const auto actor = authenticate(db, r.cookie, now, r.action != "overview");
     if (!actor)
-        return error(401, "Сессия завершена. Войдите снова.");
+        return error(401, "Сессия завершена. Войдите снова.", "session");
     if (r.action == "me")
         return Response({{"username", actor->username}, {"role", actor->role}, {"created", actor->created}});
     if (r.action == "logout") {
@@ -196,7 +211,7 @@ Response dispatch(ServerStore &db, const Request &r, qint64 now)
             return limited();
         const auto hash = db.scalar("SELECT password_hash FROM users WHERE id=?", {actor->id});
         if (!AuthPolicy::checkPassword(db.passwords, r.fields["password"].toString(), hash.toString()))
-            return denied(db, now, *actor);
+            return wrongConfirmation(db, now, *actor);
         db.run("UPDATE users SET password_hash=? WHERE id=?", {AuthPolicy::hashPassword(db.passwords, password), actor->id});
         db.audit(now, "Смена пароля", actor->username);
         return Response();

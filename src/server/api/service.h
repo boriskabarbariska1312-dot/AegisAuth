@@ -17,6 +17,7 @@ struct Request {
 
 struct Response {
     int status;
+    const char *code = nullptr;
     QByteArray body;
     QByteArray token;
     QByteArray download;
@@ -26,9 +27,14 @@ struct Response {
         : status(code), body(QJsonDocument(value).toJson(QJsonDocument::Compact)) {}
 };
 
-inline Response error(int status, const QString &message)
+inline Response error(int status, const QString &message, const char *code = nullptr)
 {
-    return Response({{"error", message}}, status);
+    QJsonObject fields{{"error", message}};
+    if (code)
+        fields.insert("code", QString::fromLatin1(code));
+    Response result(fields, status);
+    result.code = code;
+    return result;
 }
 
 Response execute(ServerStore &db, const Request &request, qint64 now);

@@ -96,3 +96,25 @@ dialog code { display:block; user-select:all; font-size:1.12em; background:var(-
   th,td { padding:8px }
   .pager { justify-content:flex-start }
 }
+.field { display:grid; gap:5px; min-width:0 }
+.field input { min-width:0; font-size:16px }
+.field .hint { display:flex; align-items:baseline; justify-content:space-between;
+  gap:8px; color:#ccbed5; font-size:.87rem; line-height:1.4 }
+.count { white-space:nowrap; font-variant-numeric:tabular-nums }
+.valid .count { color:var(--ok) }
+.valid input[name=repeat] + .hint { color:var(--ok) }
+.valid input[name=username] { border-color:#347a64 }
+.field-error,.form-error { color:#ff9da7; font-size:.92rem; overflow-wrap:anywhere }
+.field-error:empty { display:none }
+input[aria-invalid=true] { border-color:var(--error) }
+.form-error { border-left:3px solid var(--error); padding:6px 10px; background:#351d2b }
+.auth,form { min-width:0 }
+@media(max-width:480px) {
+  #entry { margin:10px auto; border-radius:18px }
+  .intro { padding:12px 16px }
+  .intro img { width:48px }
+  .auth { padding:16px }
+  .auth h1 { margin:4px 0 14px }
+  .auth form { gap:12px }
+  .check { min-height:36px }
+}

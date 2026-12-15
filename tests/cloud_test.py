@@ -1,4 +1,5 @@
 """Проверки Drogon на loopback и с реальным Docker-томом. Внешних запросов нет."""
+import concurrent.futures
 import http.client
 import http.server
 import json
@@ -16,10 +17,10 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE = sys.argv[1] == "--image"
+IMAGE = __name__ == "__main__" and sys.argv[1] == "--image"
 if IMAGE:
     sys.argv.pop(1)
-TARGET = sys.argv.pop(1)
+TARGET = sys.argv.pop(1) if __name__ == "__main__" else ROOT / "build/AegisAuthCloud"
 DOMAIN = "demo.example.test"
 DIAGNOSTIC_PATH = "/__proxy/health"
 HOST = "127.0.0.1"
@@ -334,6 +335,40 @@ class Cloud(unittest.TestCase):
         self.assertNotIn("192.0.2.99", log)
         self.assertFalse((self.base/"diag-data").exists() or (self.base/"diag-config").exists())
 
+    @unittest.skipIf(IMAGE, "Управление блокировкой SQLite доступно на хосте")
+    def test_busy_and_storage_errors(self):
+        self.cookies = []
+        self.environment = dict(self.environment, XDG_DATA_HOME=str(self.base/"busy-data"),
+                                XDG_CONFIG_HOME=str(self.base/"busy-config"))
+        self.db = self.base/"busy-data/AegisAuthCloud/server.sqlite3"
+        self.start(PASSWORD)
+        browser = self.cookie(self.call("/"))
+        fields = {"username": "BusyUser", "password": PASSWORD}
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        # Держим транзакцию в изолированной базе. Пока заняты четыре места
+        # этого клиента, пятый запрос отклоняется транспортом до проверки пароля.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                jobs = [pool.submit(self.call, "register", fields, browser) for _ in range(5)]
+                first = next(concurrent.futures.as_completed(jobs, timeout=3))
+                status, _, body = first.result()
+                self.assertEqual((status, json.loads(body)["code"]), (503, "busy"))
+            finally:
+                db.rollback()
+            self.assertEqual(sorted(job.result()[0] for job in jobs), [202]*4 + [503])
+        db.execute("""CREATE TRIGGER reject_test BEFORE INSERT ON users
+                      BEGIN SELECT RAISE(ABORT,'temporary-test-failure'); END""")
+        status, _, body = self.call("register", dict(fields, username="StorageError"), browser)
+        self.assertEqual((status, json.loads(body)["code"]), (500, "internal"))
+        self.assertNotIn(b"temporary-test-failure", body)
+        self.assertEqual(db.execute("SELECT count(*) FROM users WHERE username='StorageError'").fetchone()[0], 0)
+        log = self.stop()
+        self.assertIn("operation=register status=503 reason=queue", log)
+        self.assertIn("operation=register status=500 reason=internal", log)
+        self.assertNotIn("temporary-test-failure", log)
+
     def test_deployment(self):
         self.cookies = []
         self.login = {"username": "Teacher", "password": PASSWORD}
@@ -375,21 +410,56 @@ class Cloud(unittest.TestCase):
         first, second = self.cookie(self.call("/")), self.cookie(self.call("/"))
         self.assertFalse(first == second)
         self.assertEqual(self.call("login", {}, first+"x")[0], 403)
+        student = {"username": "AfterFailures", "password": PASSWORD}
+        for headers in ({"Host": "foreign.test"}, {"Origin": "null"}, {"Origin": ""},
+                        {"X-Forwarded-Proto": "http"}, {"X-AegisAuth": ""}):
+            self.assertEqual(self.call("register", student, first, headers)[0], 403)
+        for client in ("", first + "x"):
+            code, _, body = self.call("register", student, client)
+            self.assertEqual((code, json.loads(body)["code"]), (403, "browser"))
+        # Даже при серии отказов журнал ограничен, а каждый запрос всё равно отклонён.
+        for _ in range(12):
+            self.assertEqual(self.call("register", student, first, {"Origin": "null"})[0], 403)
         session = self.tls_login(first)
         self.assertTrue(session.startswith("__Host-AA="))
         combined = first + "; " + session
         self.assertEqual(self.call("me", cookie=combined)[0], 200)
         self.assertEqual(self.call("logout", {}, combined, {"Origin": "https://other.test"})[0], 403)
         self.assertEqual(self.call("me", cookie=combined)[0], 200)
+        # Неудачи входа не должны блокировать регистрацию в том же браузере.
+        browser = self.cookie(self.call("/"))
+        self.assertEqual(self.call("register", student, browser)[0], 202)
+        wrong = dict(student, password=REPLACEMENT)
+        unknown = self.call("login", dict(wrong, username="NotRegistered"), browser)
+        self.assertEqual(unknown[0], 401)
+        for attempt in range(5):
+            result = self.call("login", wrong, browser)
+            self.assertEqual((result[0], result[2]), (401, unknown[2]))
+        locked = self.call("login", student, browser)
+        self.assertEqual((locked[0], locked[2]), (401, unknown[2]))
+        self.assertIsNone(locked[1].get("Set-Cookie"))
+        other = dict(student, username="AnotherStudent")
+        self.assertEqual(self.call("register", other, browser)[0], 202)
+        self.cookie(self.call("login", other, browser))
+        self.cookie(self.call("login", other, second))
         for n in range(12):
             self.assertEqual(self.call("register", {"username": f"Demo{n}", "password": PASSWORD}, first)[0], 202)
         user = {"username": "Final", "password": PASSWORD}
         spoof = {"X-Real-IP": "192.0.2.200", "X-Forwarded-For": "192.0.2.200", "Forwarded": "for=192.0.2.200"}
         self.assertEqual(self.call("register", user, first, spoof)[0], 429)
         self.assertEqual(self.call("register", user, second)[0], 202)
-        self.stop()
+        log = self.stop()
+        for reason in ("host", "scheme", "origin", "csrf", "client_missing",
+                       "client_invalid", "rate_limit", "credentials"):
+            self.assertIn("reason=" + reason, log)
+        if not IMAGE:
+            self.assertIn("reason=proxy_peer", log)
+        self.assertEqual(log.count("reason=origin"), 10)
+        self.assertNotIn("AfterFailures", log)
+        self.assertNotIn("foreign.test", log)
 
         self.start(REPLACEMENT)
+        self.assertEqual(self.call("register", student, browser)[0], 403)
         self.assertTrue(initial == self.fingerprints())
         client = self.cookie(self.call("/"))
         self.cookie(self.call("login", self.login, client))

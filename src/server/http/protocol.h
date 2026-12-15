@@ -3,6 +3,7 @@
 #include "server/api/service.h"
 #include <QHttpHeaders>
 #include <QUrlQuery>
+#include <functional>
 #include <variant>
 
 namespace Web {
@@ -21,5 +22,5 @@ struct HttpInput {
 using Route = std::variant<Response, Request>;
 Route route(const HttpInput &input);
 QHttpHeaders responseHeaders(const Response &response);
-void finish(Response &response, const QString &action);
+void process(ServerStore &store, const Request &request, std::function<void(Response)> reply);
 }

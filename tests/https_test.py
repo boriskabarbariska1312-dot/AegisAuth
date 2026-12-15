@@ -158,8 +158,10 @@ class Server(unittest.TestCase):
         a = self.register("Alice")
         b = self.register("Bob")
         self.call("users", cookie=a, status=403)
-        self.call("invitations/create", {"username": "Bob", "password": PASSWORD}, a, 403)
-        self.call("invitations/create", {"username": "Bob", "password": "bad"}, root, 403)
+        denied = self.call("invitations/create", {"username": "Bob", "password": PASSWORD}, a, 403)
+        self.assertEqual(denied[0]["code"], "permission")
+        wrong = self.call("invitations/create", {"username": "Bob", "password": "bad"}, root, 403)
+        self.assertEqual(wrong[0]["code"], "confirmation")
         key = self.invite(root, "Alice")
         self.call("invitations/activate", {"key": key}, b, 400)
         self.call("invitations/revoke", {"username": "Alice"}, root)
@@ -225,10 +227,35 @@ class Server(unittest.TestCase):
         self.assertIn(b"AegisAuth", html)
         self.assertNotIn(b"https://", html)
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
-        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(headers["Referrer-Policy"], "same-origin")
         script = self.call("/js/app.js")[0]
         for key in (b"innerHTML", b"localStorage", b"sessionStorage", b"document.cookie"):
             self.assertFalse(key in script)
+
+    def test_public_forms(self):
+        for operation in ("login", "register"):
+            for field, value in (("username", "абв"), ("username", "Aa"),
+                                 ("username", "A"*33), ("password", "🔑"*14), ("password", "🔑"*129)):
+                data = {"username": "Test", "password": PASSWORD, field: value}
+                self.assertEqual(self.call(operation, data, status=400)[0]["code"], field)
+        for length in (15, 128):
+            data = {"username": "User" + str(length), "password": "🔑"*length}
+            first = self.call("register", data, status=202)
+            duplicate = self.call("register", dict(data, password=PASSWORD), status=202)
+            self.assertEqual(first[0], duplicate[0])
+            self.assertIsNone(duplicate[1].get("Set-Cookie"))
+            self.login(data["username"], data["password"])
+        root = self.login()
+        self.call("users/disable", {"username":"User128"}, root)
+        results = []
+        for name in ("User15", "NoUser", "User128"):
+            started = time.monotonic()
+            data, headers, _ = self.call("login", {"username":name, "password":PASSWORD}, status=401)
+            self.assertGreaterEqual(time.monotonic() - started, .19)
+            self.assertEqual(data["code"], "credentials")
+            self.assertIsNone(headers.get("Set-Cookie"))
+            results.append(data)
+        self.assertEqual(results, [results[0]]*3)
 
     def test_owner_reserve(self):
         self.register("Reader")
@@ -236,11 +263,15 @@ class Server(unittest.TestCase):
             db.execute("DELETE FROM rate_limits")
             db.executemany("INSERT INTO rate_limits VALUES(?,?,?,?)",
                            [(int(time.time()), "register", "other", str(i)) for i in range(110)])
-        self.call("login", {"username": "Reader", "password": PASSWORD}, status=429)
+        ordinary = self.call("login", {"username": "Reader", "password": PASSWORD}, status=429)
+        for name in ("Nobody", "Owner"):
+            denied = self.call("login", {"username": name, "password": PASSWORD+"!"}, status=429)
+            self.assertEqual(ordinary[0], denied[0])
+            self.assertEqual(denied[1]["Retry-After"], "60")
         self.login("owner")
         with sqlite3.connect(self.db) as db:
             db.executemany("INSERT INTO rate_limits VALUES(?,?,?,?)",
-                           [(int(time.time()), "login", "other", "Owner") for i in range(9)])
+                           [(int(time.time()), "login", "other", "Owner") for i in range(8)])
         self.call("login", {"username": "Owner", "password": PASSWORD}, status=429)
 
     def test_lockout(self):

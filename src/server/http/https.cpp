@@ -192,19 +192,14 @@ bool Https::handleRequest(const QHttpServerRequest &request, QHttpServerResponde
     auto job = std::get<Web::Request>(std::move(route));
     auto reply = std::make_shared<QHttpServerResponder>(std::move(responder));
     QMetaObject::invokeMethod(worker_, [this, job, reply] {
-        Web::Response response;
-        try {
-            response = Web::execute(*store_, job, QDateTime::currentSecsSinceEpoch());
-        } catch (const std::exception &) {
-            response = Web::error(500, "Операция не выполнена. Обратитесь к владельцу.");
-        }
-        Web::finish(response, job.action);
-        QMetaObject::invokeMethod(this, [this, response, reply, ip = job.ip] {
-            --total_;
-            if (!--pending_[ip])
-                pending_.remove(ip);
-            send(*reply, response);
-        }, Qt::QueuedConnection);
+        Web::process(*store_, job, [this, reply, ip = job.ip](Web::Response response) {
+            QMetaObject::invokeMethod(this, [this, response, reply, ip] {
+                --total_;
+                if (!--pending_[ip])
+                    pending_.remove(ip);
+                send(*reply, response);
+            }, Qt::QueuedConnection);
+        });
     }, Qt::QueuedConnection);
     return true;
 }
